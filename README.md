@@ -24,9 +24,17 @@
 - **维护**：设置页内置接口自检（首页 / 搜索 / 播放 / 联想连通性一键检测，灰 / 绿 / 红状态标识）
 - **更新**：应用内自动检测与下载，github.com 不通时自动切换国内镜像；覆盖安装保留本机记录
 
+## 当前状态（0.37.5 · 2026-12-17）
+
+- **详情数据源切到官方接口**：官网 `/detail` 页被 acrawler 反爬挑战拦截（非浏览器客户端只拿得到验证码中间页），详情页与收藏更新检查改走官方 App 同款签名接口 `video_detail/v1`，带回剧名 / 封面 / 简介 / 标签 / 全量分集 / 评分；官网 HTML 保留为失败时的回落路径。取流链路（`video_tab` / `fallback-play-info`）不受影响，实测 1080P 可正常起播
+- **性能加固**：取址阶梯缓存 `ladderCache` 改 LRU（上限 200 条，先清过期再逐出最旧）、`compatCache` 改并发安全并加驱逐；播放进度记忆超 200 条自动清空；低内存（`TRIM_MEMORY_RUNNING_LOW`）时推荐流四个集合整体清空重来，低端电视不再长期占堆
+- **推荐流拆出 `FreeFeedController`**：自由刷剧的队列 / 拉取等待链 / 两集串行预取 / 首块预读从 MainActivity 抽出，起播与键位仍留在 Activity；MainActivity 净删约 140 行，为后续继续拆分（播放控制器 / 设置页）铺路
+
 ## 工程结构
 
 - `kotlin-tv/`：客户端工程（Kotlin + Android 原生 View + Media3），单测、构建与发布说明见其 README
+  - `core/`：内容 / 播放 / 签名 / 遥控协议等核心逻辑（JVM 可跑，含 `:core:run` 网络探针）
+  - `app/`：电视端 UI（MainActivity + 各屏 + FreeFeedController 等控制器）
 - `scripts/`：正式包构建与发布脚本
 - `deploy/`：匿名装机统计的云函数部署
 - `docs/`：方案设计、调研与历史资料（文档索引见 [项目现状](docs/PROJECT_STATUS.md)）；版本改动见 [更新日志](docs/CHANGELOG.md)
