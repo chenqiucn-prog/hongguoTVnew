@@ -727,23 +727,67 @@ class ContentRepositoryTest {
         assertEquals(ids,repo.detail("123").episodes)
     }
 
-    @Test fun feedDetailLiteKeepsSiteEpisodesAndSkipsOfficialDetailApi() {
-        // detailLite 是纯轻量详情：只要起播第一集，不打官方详情接口。
+    @Test fun detailLitePrefersOfficialDetailAndFallsBackToSiteHtml() {
+        // 2026-12-16 起官网详情页被 acrawler 反爬挑战拦截（没有 _ROUTER_DATA）：详情优先走官方
+        // video_detail/v1，官方接口失败才回落官网 HTML（保留官网下发的分集）。
+        val ids=(1..5).map { "900$it" }
+        val repo=repository { request ->
+            if(request.url.encodedPath=="/novel/player/video_detail/v1/") {
+                val rows=JSONArray(); ids.forEach { rows.put(JSONObject().put("vid",it)) }
+                JSONObject().put("code",0).put("data",JSONObject().put("video_data",JSONObject()
+                    .put("series_title","测试剧").put("series_intro","简介").put("series_cover","https://example.com/c.jpg")
+                    .put("episode_cnt",5).put("episode_right_text","全5集").put("video_list",rows))).toString()
+            } else throw AssertionError("官方详情成功后不该再请求官网详情页")
+        }
+        val d=repo.detailLite("123")
+        assertEquals(ids,d.episodes)
+        assertEquals("测试剧",d.series.title)
+        assertEquals("简介",d.series.description)
+        assertEquals("全5集",d.series.badge)
+
         val series=JSONObject().put("series_id","123").put("series_name","测试剧").put("episode_cnt",60)
             .put("vid_list",JSONArray().put("v1_a").put("v1_b").put("v1_c"))
         val html="""<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":$series}}};</script>"""
         var calls=0
-        val repo=repository { calls++; html }
-        assertEquals(listOf("v1_a","v1_b","v1_c"),repo.detailLite("123").episodes)
-        assertEquals(1,calls)
+        val fallback=repository { calls++; html }
+        assertEquals(listOf("v1_a","v1_b","v1_c"),fallback.detailLite("123").episodes)
+        assertEquals(2,calls)
+    }
+
+    @Test fun officialDetailBuildsSeriesEpisodesAndSocialFromVideoDetail() {
+        val rows=JSONArray().put(JSONObject().put("vid","900")).put(JSONObject().put("vid","901"))
+        val videoData=JSONObject()
+            .put("series_title","官方剧名").put("series_intro","官方简介")
+            .put("series_cover","https://example.com/cover.jpg").put("episode_cnt",2)
+            .put("episode_right_text","全2集")
+            .put("category_schema",JSONArray().put(JSONObject().put("name","爱情")).put(JSONObject().put("name","古风")).toString())
+            .put("secondary_infos",JSONArray().put(JSONObject().put("data_type",4).put("content","9.4分")))
+            .put("followed_cnt",1453172).put("hot_score",66675804)
+            .put("series_sub_title_list",JSONArray().put("全2集").put("红果热度值6667万"))
+            .put("video_list",rows)
+        val paths=mutableListOf<String>()
+        val repo=repository { request ->
+            paths+=request.url.encodedPath
+            if(request.url.encodedPath=="/novel/player/video_detail/v1/")
+                JSONObject().put("code",0).put("data",JSONObject().put("video_data",videoData)).toString()
+            else throw AssertionError("官方详情成功后不该再请求官网详情页")
+        }
+        val d=repo.detailLite("123")
+        assertEquals(listOf("900","901"),d.episodes)
+        assertEquals("官方剧名",d.series.title)
+        assertEquals("https://example.com/cover.jpg",d.series.cover)
+        assertEquals("官方简介",d.series.description)
+        assertEquals("爱情 · 古风",d.series.tags)
+        assertEquals(9.4,d.social.rating,0.001)
+        assertEquals("145.3万收藏",d.social.favoriteText)
+        assertEquals("6667万热度",d.social.heatText)
+        assertEquals(listOf("/novel/player/video_detail/v1/"),paths)
     }
 
     @Test fun feedDetailFillsFullEpisodesForBinge() {
         // 自由刷剧按 ←/→ 转本剧连播：官网匿名页只给 3 集，必须补齐全量才够得到后面的集数。
+        // 2026-12-16 起官网详情页被 acrawler 拦截，官方详情接口直接带回全量分集（一次请求，不再回落官网）。
         val ids=(1..60).map { "900$it" }
-        val series=JSONObject().put("series_id","123").put("series_name","测试剧").put("episode_cnt",60)
-            .put("vid_list",JSONArray().put("v1_a").put("v1_b").put("v1_c"))
-        val html="""<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":$series}}};</script>"""
         var detailApiCalls=0
         val repo=repository { request ->
             if(request.url.encodedPath=="/novel/player/video_detail/v1/") {
@@ -751,8 +795,9 @@ class ContentRepositoryTest {
                 val rows=JSONArray()
                 ids.forEach { rows.put(JSONObject().put("vid",it)) }
                 JSONObject().put("code",0)
-                    .put("data",JSONObject().put("video_data",JSONObject().put("video_list",rows))).toString()
-            } else html
+                    .put("data",JSONObject().put("video_data",JSONObject()
+                        .put("series_title","测试剧").put("episode_cnt",60).put("video_list",rows))).toString()
+            } else throw AssertionError("官方详情成功后不该再请求官网详情页")
         }
         assertEquals(ids,repo.detailFeed("123").episodes)
         assertEquals(1,detailApiCalls)

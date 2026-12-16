@@ -55,7 +55,9 @@ class FavoriteMonitor(private val library: Library, source: ContentRepository, p
             lastChangedId = null
             job = worker.submit {
                 if (ticket != epoch) return@submit
-                val result = runCatching { owned.run { repository.detail(item.id) } }
+                // 检查收藏更新只需要集数与更晚的季；detailLite 优先走官方详情接口，
+                // 官网 /detail 被 acrawler 拦截时不再反复打反爬墙（detail() 还会附带官网补季扫描）。
+                val result = runCatching { owned.run { repository.detailLite(item.id) } }
                 main.post {
                     if (ticket != epoch) return@post
                     job = null

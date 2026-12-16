@@ -121,21 +121,17 @@ class MainActivity: Activity() {
             loginCookie = { runCatching { accountManager.account?.cookie }.getOrNull() },
         )
     }
-    /** 推荐队列：按官方流顺序累积；详情缓存与首集地址缓存让上下换剧不用现等网络。 */
-    private val recommendItems=mutableListOf<Series>()
-    private val recommendDetails=java.util.concurrent.ConcurrentHashMap<String,Detail>()
-    /** 首集地址缓存（10 分钟 TTL）：命中后 playEpisode 连取址请求都省掉。 */
-    private val recommendStreams=java.util.concurrent.ConcurrentHashMap<String,Pair<Long,StreamInfo>>()
-    /** 已 prepare 好的首集流（只给紧邻的下一部备一份）：换剧时省掉现场下载首块的 0.5~1 秒 */
-    private val recommendVideos=java.util.concurrent.ConcurrentHashMap<String,Pair<Long,RemoteVideo>>()
-    private var recommendCursor=-1
-    private var recommendLoading=false
-    private var recommendEnd=false
-    private var recommendStatus=""
-    private var recommendGeneration=0
-    /** 最近一次预取的起点；Int.MIN_VALUE=没预取过（-1 是预热场景的合法起点）。 */
-    private var recommendPrefetching=Int.MIN_VALUE
-    private val recommendWaiters=mutableListOf<(Boolean)->Unit>()
+    /** 自由刷剧的队列/拉取/预取状态机（2026-12-17 从本类抽出，见 FreeFeedController）。
+     *  队列、详情缓存、首集地址与首集流都在它里面；本类只留 UI 态（recommendMode 等）。
+     *  延迟到 [prefetchWorker] 就绪后构建，避开类属性初始化顺序问题。 */
+    private val feed by lazy {
+        FreeFeedController(
+            main=main, io=io, prefetch=prefetchWorker,
+            discovery=discovery, repository=repository,
+            isDestroyed={ isDestroyed }, hiddenIds={ library.hidden() },
+            progressOf={ library.progress(it) }, maxQuality={ library.maxQuality },
+        )
+    }
     /** 自由刷剧过渡动画最短停留：够看清提示，又不至于让人觉得卡住。 */
     private val FEED_TRANSITION_MS=900L
     /** 自动预拉只做一次：失败后停在落点页等用户手动重试，别在失败里反复打接口。 */
@@ -2700,31 +2696,30 @@ class MainActivity: Activity() {
                 Toast.makeText(this,L10n.tr("推荐暂不可用，稍后再试"),Toast.LENGTH_SHORT).show()
                 return@ensureRecommendFeed
             }
-            if(recommendCursor<0) recommendCursor=0
+            if(feed.cursor<0) feed.cursor=0
             // 动画这几百毫秒别浪费：把后面两部的详情与首集地址也取好，刷起来才不卡
-            prefetchRecommend(recommendCursor)
-            maybePrefetchRecommendPage()
-            val series=recommendItems.getOrNull(recommendCursor)
-            android.util.Log.i("HongguoTV","FreeFeed enter cursor=$recommendCursor items=${recommendItems.size} detailCached=${series?.let { recommendDetails.containsKey(it.id) }}")
-            if(series==null || recommendDetails.containsKey(series.id)) { revealFreeFeed(startedAt); return@ensureRecommendFeed }
+            prefetchRecommend(feed.cursor)
+            val series=feed.items.getOrNull(feed.cursor)
+            android.util.Log.i("HongguoTV","FreeFeed enter cursor=${feed.cursor} items=${feed.items.size} detailCached=${series?.let { feed.cachedDetail(it.id)!=null }}")
+            if(series==null || feed.cachedDetail(series.id)!=null) { revealFreeFeed(startedAt); return@ensureRecommendFeed }
             // 第一部的详情趁动画现取：拿到（轻量详情，不带补季扫描）就揭幕起播，比
             // 揭幕后 openDetail 现场拉全量详情快 1-2 秒（用户 2026-11-18：首次进入偏慢）
             var revealed=false
             val revealOnce={ if(!revealed) { revealed=true; revealFreeFeed(startedAt) } }
             work({ repository.detailFeed(series.id) },{ d ->
-                recommendDetails[series.id]=d
+                feed.putCachedDetail(series.id,d)
                 // 揭幕前把本部续播集的地址也备好（用户 2026-11-23：首次进入偏慢）：
                 // 过渡动画还剩几百毫秒，正好并行打这一发取址；起播时 playEpisode 命中
-                // recommendStreams 直接 prepare，省掉一次串行的取址往返（约 0.5~1 秒）。
+                // feed 的流缓存直接 prepare，省掉一次串行的取址往返（约 0.5~1 秒）。
                 val progress=library.progress(series.id)
                 val target=ResumePlayback.target(d.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
                 val episode=d.episodes.getOrNull(target.index)
-                val fresh=episode!=null && recommendStreams[episode]?.let { android.os.SystemClock.elapsedRealtime()-it.first<10*60_000L }==null
+                val fresh=episode!=null && feed.cachedStreamAge(episode)<10*60_000L && feed.cachedStream(episode)==null
                 if(fresh) {
                     val maxQ=library.maxQuality; val wanted=episode!!
                     prefetchWorker.submit {
                         runCatching { repository.stream(wanted,maxQ,quiet=true) }.getOrNull()?.let {
-                            recommendStreams[wanted]=android.os.SystemClock.elapsedRealtime() to it
+                            feed.putCachedStream(wanted,it)
                         }
                     }
                 }
@@ -2741,7 +2736,7 @@ class MainActivity: Activity() {
         val holdMs=(FEED_TRANSITION_MS-(android.os.SystemClock.elapsedRealtime()-startedAt)).coerceAtLeast(0)
         main.postDelayed({
             dismissFreeFeedTransition(); feedEntering=false
-            if(foreground && screen=="catalog") playRecommend(recommendCursor.coerceIn(0,recommendItems.lastIndex))
+            if(foreground && screen=="catalog") playRecommend(feed.cursor.coerceIn(0,feed.items.lastIndex))
         },holdMs)
     }
 
@@ -2806,60 +2801,20 @@ class MainActivity: Activity() {
         }.start()
     }
 
-    /** 队列有货直接过，没货（或正在拉）就挂到 loadRecommendFeed 的等待链上。 */
-    private fun ensureRecommendFeed(then: (Boolean)->Unit) {
-        if(recommendItems.isNotEmpty()) { maybePrefetchRecommendPage(); then(true); return }
-        loadRecommendFeed(then)
-    }
-
-    /** 拉一页官方推荐流（后台），回 UI 追加队列；多个等待方排队，完成后逐个唤醒。 */
-    private fun loadRecommendFeed(then: (Boolean)->Unit) {
-        if(recommendLoading) { recommendWaiters.add(then); return }
-        recommendLoading=true
-        val generation=++recommendGeneration
-        recommendStatus="正在获取推荐…"
-        io.submit {
-            val result=runCatching { discovery.nextPage() }
-            main.post {
-                if(isDestroyed || generation!=recommendGeneration) return@post
-                recommendLoading=false
-                var ok=false
-                result.onSuccess { page ->
-                    val known=recommendItems.mapTo(HashSet()) { it.id }
-                    val fresh=page.items.filterNot { it.id in known || it.id in library.hidden() }
-                    recommendItems+=fresh
-                    if(!page.hasMore) recommendEnd=true
-                    ok=recommendItems.isNotEmpty()
-                    recommendStatus=if(recommendItems.isEmpty()) "推荐接口没有返回内容" else "已就绪 · ${recommendItems.size} 部候选 · ${if(discovery.lastRoute=="TAB") "个性化推荐" else "热门榜单"}"
-                    android.util.Log.i("HongguoTV","recommend page fresh=${fresh.size} total=${recommendItems.size} route=${discovery.lastRoute} note=${discovery.lastNote}")
-                    maybePrefetchRecommendPage()
-                }.onFailure { error ->
-                    recommendStatus="推荐暂不可用（${error.message ?: "网络异常"}）"
-                    android.util.Log.w("HongguoTV","recommend failed",error)
-                }
-                val waiters=recommendWaiters.toList(); recommendWaiters.clear()
-                for(waiter in waiters) waiter(ok)
-                then(ok)
-            }
-        }
-    }
-
-    /** 队列剩不到 4 部就提前续拉下一页：刷到底部不用现场等网络（用户 2026-11-18）。 */
-    private fun maybePrefetchRecommendPage() {
-        if(recommendEnd || recommendLoading) return
-        if(recommendItems.size-(recommendCursor+1)<=3) loadRecommendFeed { }
-    }
+    /** 队列有货直接过，没货（或正在拉）就挂到 feed.load 的等待链上（逻辑在 FreeFeedController）。 */
+    private fun ensureRecommendFeed(then: (Boolean)->Unit) = feed.ensureFeed(then)
+    private fun loadRecommendFeed(then: (Boolean)->Unit) = feed.load(then)
+    private fun prefetchRecommend(index: Int) = feed.prefetch(index)
 
     /** 从队列第 index 部起播：缓存过的详情跳过详情页直接起播，播完自动下一部。 */
     private fun playRecommend(index: Int) {
-        if(index !in recommendItems.indices) return
-        recommendCursor=index
+        if(index !in feed.items.indices) return
+        feed.markPlayed(index)
         recommendMode=true; feedDetailBrowsing=false
         // 换了新的一部就回到「播完下滑换剧」的默认节奏；本剧连播要重新按 ←/→ 开启
         feedSeriesBinge=false
-        val series=recommendItems[index]
-        maybePrefetchRecommendPage()
-        val cached=recommendDetails[series.id]
+        val series=feed.items[index]
+        val cached=feed.cachedDetail(series.id)
         val open={ if(cached!=null) openDetail(series,resume=true,preloaded=cached) else openDetail(series,resume=true) }
         // 换剧整页重建，中间一样会黑：先冻住当前画面，新剧首帧渲染出来才撤（用户 2026-11-19）
         if(screen=="player" && player!=null && playerView!=null) freezeFrame(seriesLoadingTip) { open() }
@@ -2868,67 +2823,23 @@ class MainActivity: Activity() {
 
     /** ↑↓ 换剧：队列内前后移动，越过尾部自动续拉一页（正常都已被 maybePrefetch 提前拉好）。 */
     private fun switchRecommend(direction: Int) {
-        val target=recommendCursor+direction
+        val target=feed.cursor+direction
         if(target<0) { Toast.makeText(this,L10n.tr("已经是推荐里的第一部了"),Toast.LENGTH_SHORT).show(); return }
-        if(target<recommendItems.size) { playRecommend(target); return }
-        if(recommendEnd) { Toast.makeText(this,L10n.tr("推荐刷到底了，返回键回首页"),Toast.LENGTH_SHORT).show(); return }
-        loadRecommendFeed { ok ->
-            if(ok && target<recommendItems.size) playRecommend(target) else Toast.makeText(this,L10n.tr("没拉到更多推荐"),Toast.LENGTH_SHORT).show()
+        if(target<feed.items.size) { playRecommend(target); return }
+        feed.load { ok ->
+            if(ok && target<feed.items.size) playRecommend(target) else Toast.makeText(this,L10n.tr("没拉到更多推荐"),Toast.LENGTH_SHORT).show()
         }
     }
 
     /** 一集播完自动下滑到下一部（推荐 feed 的核心节奏）。 */
     private fun nextRecommend() {
-        val target=recommendCursor+1
-        if(target<recommendItems.size) { playRecommend(target); return }
-        if(recommendEnd) { Toast.makeText(this,L10n.tr("推荐刷到底了，返回键回首页"),Toast.LENGTH_SHORT).show(); returnToRecommendPage(); return }
-        loadRecommendFeed { ok -> if(ok && target<recommendItems.size) playRecommend(target) else returnToRecommendPage() }
-    }
-
-    /** 预取当前部起后面几部的详情与首集地址：独立线程池，绝不占用起播队列。
-     *  首页预热传 -1（只备推荐第 0 部），点进自由刷剧传 recommendCursor（第 1、2 部）。 */
-    private fun prefetchRecommend(index: Int) {
-        if(recommendPrefetching==index) return
-        recommendPrefetching=index
-        // 两部预取收进同一个任务串行取址：此前每部各开一个线程并发打取址接口，
-        // 加上起播那一发，进自由刷剧瞬间 3 个取址齐飞，服务端风控敏感期极易当场触发冷却
-        // （2026-11-23 用户实测「一进自由刷剧就限流」）。串行后峰值并发降到 2。
-        // 目标集必须在主线程先取好（library 非线程安全），后台只做网络。
-        val targets=mutableListOf<Pair<Int,Pair<String,String?>>>()
-        for(offset in 1..2) {
-            val next=recommendItems.getOrNull(index+offset) ?: continue
-            // 首页预热只备「紧邻下一部」的地址：用户停在首页不点刷剧时，每次开 App
-            // 白发 2 个取址请求纯添风控密度（2026-11-23）；进 feed 后起播成功还会再调一次，届时两部都备。
-            if(index<0 && offset==2) continue
-            targets+=offset to (next.id to library.progress(next.id)?.episodeId)
+        val target=feed.cursor+1
+        if(target<feed.items.size) { playRecommend(target); return }
+        if(feed.ended) {
+            Toast.makeText(this,L10n.tr("推荐刷到底了，返回键回首页"),Toast.LENGTH_SHORT).show()
+            returnToRecommendPage(); return
         }
-        prefetchWorker.submit {
-            for((offset,target) in targets) {
-                val (seriesId,wantedEpisode)=target
-                // 详情已经缓存过也要继续往下走：地址/首块可能还没备，跳过就等于白预取
-                val detail=recommendDetails[seriesId] ?: runCatching { repository.detailFeed(seriesId) }.getOrNull()
-                    ?.also { recommendDetails[seriesId]=it } ?: continue
-                val episode=detail.episodes.firstOrNull { it==wantedEpisode } ?: detail.episodes.firstOrNull() ?: continue
-                val now=android.os.SystemClock.elapsedRealtime()
-                val info=recommendStreams[episode]?.takeIf { now-it.first<10*60*1000L }?.second
-                    ?: runCatching { repository.stream(episode,library.maxQuality,quiet=true) }.getOrNull()
-                        ?.also { recommendStreams[episode]=now to it } ?: continue
-                // 只给「紧邻的下一部」预读首块：换剧时 RemoteVideo 已经能直接用，省掉现场 prepare 的 0.5~1 秒。
-                // 再往后那部只备地址——慢网下每部多下 2MB 会跟正在播的抢带宽。
-                if(offset==1 && !recommendVideos.containsKey(episode)) {
-                    runCatching { RemoteVideo(repository.http,info).prepare() }.getOrNull()?.let { prepared ->
-                        // 最多留 3 部，超出把最旧的关掉，别让预取一直占着连接
-                        while(recommendVideos.size>=3) {
-                            val oldest=recommendVideos.entries.minByOrNull { it.value.first } ?: break
-                            recommendVideos.remove(oldest.key)?.second?.let { runCatching { it.close() } }
-                        }
-                        recommendVideos[episode]=android.os.SystemClock.elapsedRealtime() to prepared
-                        android.util.Log.i("HongguoTV","Prefetch video ready episode=$episode from=$index")
-                    }
-                }
-                android.util.Log.i("HongguoTV","Prefetch recommend from=$index id=$seriesId episode=$episode stream=${recommendStreams.containsKey(episode)}")
-            }
-        }
+        feed.load { ok -> if(ok && target<feed.items.size) playRecommend(target) else returnToRecommendPage() }
     }
 
     /** 退出全屏 feed：哪个页签进来就回哪（用户 2026-11-18）；首页回「自由刷剧」按钮上。播放器必须收干净。 */
@@ -5315,8 +5226,8 @@ class MainActivity: Activity() {
             }
         }
         val prefetched=if(position==0L && !recovering) preparedNext.take("$requestedId:$maxQuality") else null
-        // 换剧专用：预取阶段已经把下一部首集连首块都拉好了（recommendVideos，10 分钟 TTL）
-        val readyVideo=recommendVideos.remove(requestedId)?.let { cached ->
+        // 换剧专用：预取阶段已经把下一部首集连首块都拉好了（feed 的 videos 缓存，10 分钟 TTL）
+        val readyVideo=feed.takeVideo(requestedId)?.let { cached ->
             if(android.os.SystemClock.elapsedRealtime()-cached.first<10*60_000L) cached.second
             else { runCatching { cached.second.close() }; null }
         }
@@ -5495,8 +5406,7 @@ class MainActivity: Activity() {
         syncMediaSession()
         val ticket=generation
         // 推荐 feed 预取过首集地址就直接用（10 分钟 TTL，地址带时效）
-        val warmStream=recommendStreams[requestedId]
-            ?.takeIf { android.os.SystemClock.elapsedRealtime()-it.first<10*60*1000L }?.second
+        val warmStream=if(feed.cachedStreamAge(requestedId) in 0 until 10*60*1000L) feed.cachedStream(requestedId) else null
         // readyVideo 已在函数开头取好（queueAttach 判定要用）；这里只合并两条预取路径
         val preparedSource=prefetched ?: readyVideo
         work({
@@ -5561,7 +5471,7 @@ class MainActivity: Activity() {
                         // 起播成功后再预取后两部：此刻网络与解码器都已就绪，抢跑不会拖慢当前这部
                         if(recommendMode) {
                             recommendFailStreak=0
-                            prefetchRecommend(recommendCursor)
+                            prefetchRecommend(feed.cursor)
                             // feed 里没有「点进来」这个动作，键位提示得主动亮一次；但只亮一次——
                             // 自动连播/自动下滑换集换剧（用户 2026-11-18：HUD 不必唤起）都不再打扰
                             if(!feedHintShown) { feedHintShown=true; showHud() }
@@ -7319,7 +7229,15 @@ class MainActivity: Activity() {
         val ended=completed || p.playbackState==Player.STATE_ENDED
         val position=p.currentPosition.coerceAtLeast(0)
         // 逐集记录：换集后再回来能接着播；看完的集不留记录，回来时从头开始。
-        episodeKey(episodeIndex)?.let { key -> if(ended) episodePositions.remove(key) else episodePositions[key]=position }
+        episodeKey(episodeIndex)?.let { key ->
+            if(ended) episodePositions.remove(key)
+            else {
+                // 未看完就退出的集会一直留在表里（只增不减）：超出上限时整表清空重来，
+                // 代价只是那些集回看时从头开始，远小于长期占堆。
+                episodePositions[key]=position
+                if(episodePositions.size>200) episodePositions.clear()
+            }
+        }
         val progress=WatchProgress(data.series,data.episodes[episodeIndex],episodeIndex,position,p.duration.coerceAtLeast(0),ended,System.currentTimeMillis())
         library.save(progress)
         // 顺带上报官方推荐画像：saveProgress 覆盖了换集/暂停/退出/播完四类时机（60s 节流在内部）
@@ -9955,7 +9873,7 @@ class MainActivity: Activity() {
             "player" -> if(recommendMode) { saveProgress(); returnToRecommendPage() } else if(player?.playbackState==Player.STATE_ENDED) returnToDetail() else if(hud.visibility==View.VISIBLE && !playError) hidePlaybackOverlay() else returnToDetail()
             "detail" -> {
                 // 自由刷剧确认进来的详情：返回＝续播当前剧，从哪进回哪（用户 2026-11-18）
-                if(feedDetailBrowsing && recommendItems.isNotEmpty()) { feedDetailBrowsing=false; playRecommend(recommendCursor.coerceIn(0,recommendItems.lastIndex)); return }
+                if(feedDetailBrowsing && feed.items.isNotEmpty()) { feedDetailBrowsing=false; playRecommend(feed.cursor.coerceIn(0,feed.items.lastIndex)); return }
                 feedDetailBrowsing=false
                 showCatalog()
             }
@@ -10192,7 +10110,11 @@ class MainActivity: Activity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if(::artwork.isInitialized) artwork.trimMemory(level)
-        if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) cancelPrefetch()
+        if(level>=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            cancelPrefetch()
+            // 推荐流三个集合只增不减（刷剧越久越大）：低内存时清空重来，代价是下次进推荐重新拉一页。
+            feed.trimMemory()
+        }
     }
     override fun onDestroy() {
         generation++; cancelWork()
@@ -10203,7 +10125,7 @@ class MainActivity: Activity() {
         third?.release()
         artwork.close(); releaseCatalogViews(); mediaSession.release(); main.removeCallbacksAndMessages(null)
         io.shutdownNow(); prefetchWorker.shutdownNow(); networkCleanup.shutdown()
-        recommendVideos.values.forEach { runCatching { it.second.close() } }; recommendVideos.clear()
+        feed.releaseVideos()
         Thread({ repository.http.dispatcher.cancelAll(); repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() },"hongguotv-network-cleanup").start()
         super.onDestroy()
         if(killOnDestroy) android.os.Process.killProcess(android.os.Process.myPid())

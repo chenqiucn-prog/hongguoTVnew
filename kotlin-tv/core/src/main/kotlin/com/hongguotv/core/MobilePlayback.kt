@@ -243,19 +243,18 @@ internal object MobilePlayback {
         return parse(text, id)
     }
 
-    /** 官方详情接口：拿一部剧的全量分集 ID。
+    /** 官方详情接口原始 `video_data`：剧名、封面、简介、标签、全量分集与社交数都在里面。
      *
-     *  背景（2026-11-27）：官网 SEO 详情页对匿名访客只下发前 3 集 `vid_list`（实测 6 部剧全是 3/60+），
-     *  旧版能拿全量，改版后不能。官方客户端的 `video_detail/v1` 仍返回 `video_data.video_list[]`
-     *  全量分集，每项 `vid` 就是官方取址认识的纯数字 ID（上游 openhongguo 同一链路）。
-     *  失败/空响应返回 null —— 详情页继续用官网下发的 3 集，不把整页打成错误。 */
-    fun videoDetail(
+     *  2026-12-16 起官网 `/detail` 页面被 acrawler 反爬挑战拦截（非浏览器客户端只拿到验证码中间页，
+     *  没有 `_ROUTER_DATA`），详情改由这条官方 App 同款签名接口提供。
+     *  失败/空响应返回 null，由调用方决定回落官网 HTML 还是报错。 */
+    fun videoDetailData(
         seriesId: String,
         identity: PlaybackDeviceSession.Profile,
         http: OkHttpClient,
         signer: Signer,
         now: Long,
-    ): List<String>? {
+    ): JSONObject? {
         if (!seriesId.matches(Regex("[0-9]{1,30}"))) return null
         val payload = """{"series_id":"$seriesId","biz_param":{"caller_scene":"single_col","detail_page_version":0,"from_video_id":"","need_all_video_definition":false,"need_mp4_align":false,"source":4,"video_id_type":1}}"""
         val body = gzip(payload.toByteArray(Charsets.UTF_8))
@@ -294,7 +293,24 @@ internal object MobilePlayback {
             ContentRepository.probeLog?.invoke("video_detail code=${root.optInt("code", -1)}")
             return null
         }
-        val rows = root.optJSONObject("data")?.optJSONObject("video_data")?.optJSONArray("video_list") ?: return null
+        return root.optJSONObject("data")?.optJSONObject("video_data")
+    }
+
+    /** 官方详情接口：拿一部剧的全量分集 ID。
+     *
+     *  背景（2026-11-27）：官网 SEO 详情页对匿名访客只下发前 3 集 `vid_list`（实测 6 部剧全是 3/60+），
+     *  旧版能拿全量，改版后不能。官方客户端的 `video_detail/v1` 仍返回 `video_data.video_list[]`
+     *  全量分集，每项 `vid` 就是官方取址认识的纯数字 ID（上游 openhongguo 同一链路）。
+     *  失败/空响应返回 null —— 详情页继续用官网下发的 3 集，不把整页打成错误。 */
+    fun videoDetail(
+        seriesId: String,
+        identity: PlaybackDeviceSession.Profile,
+        http: OkHttpClient,
+        signer: Signer,
+        now: Long,
+    ): List<String>? {
+        val videoData = videoDetailData(seriesId, identity, http, signer, now) ?: return null
+        val rows = videoData.optJSONArray("video_list") ?: return null
         val ids = (0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.str("vid") }
             .filter { it.matches(EPISODE_ID) }.distinct()
         if (ids.isEmpty()) {

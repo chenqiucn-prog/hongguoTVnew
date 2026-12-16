@@ -562,11 +562,68 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         }
         return ids
     }
+    /**
+     * 官方详情接口（`video_detail/v1`）直接构造详情。
+     *
+     * 2026-12-16 起官网 `/detail?series_id=…` 被 acrawler 反爬挑战拦截：非浏览器客户端只能拿到
+     * 验证码中间页（`__ac_nonce` + `_$jsvmprt` 混淆脚本，没有 `_ROUTER_DATA`），继续解析 HTML 只会
+     * 报「页面没有内容数据」。官方 App 同款签名接口仍正常下发剧名/封面/简介/标签/全量分集/评分等，
+     * 改由它作为详情首选数据源；接口失败返回 null，由调用方回落到官网 HTML。
+     */
+    private fun officialDetail(id: String): Detail? {
+        val data=try {
+            MobilePlayback.videoDetailData(id,playbackSession.profile(http),http,signer,clock())
+        } catch (canceled: java.io.InterruptedIOException) {
+            throw canceled
+        } catch (problem: Exception) {
+            null
+        } ?: return null
+        val rows=data.optJSONArray("video_list") ?: return null
+        val episodes=(0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.str("vid")?.takeIf { vid -> vid.matches(EPISODE_ID) } }.distinct()
+        if(episodes.isEmpty()) return null
+        val title=seriesTitle(data.str("series_title"))
+        if(title.isBlank()) return null
+        val tags=runCatching {
+            val raw=data.opt("category_schema")
+            val array=when(raw) { is JSONArray -> raw; is String -> JSONArray(raw); else -> null } ?: return@runCatching emptyList<String>()
+            array.objects().mapNotNull { it.str("name").takeIf { name -> name.isNotBlank() } }
+        }.getOrDefault(emptyList())
+        val count=data.optInt("episode_cnt",0)
+        val badge=data.str("episode_right_text").ifEmpty { if(count>0) "全 $count 集" else "" }
+        val series=Series(id,title,cleanUrl(data.str("series_cover")),data.str("series_intro"),badge,tags.take(5).joinToString(" · "))
+        return Detail(series,episodes,social=officialSocial(data))
+    }
+
+    /** 官方详情接口的社交数：评分来自 `secondary_infos` 的「9.4分」，收藏/热度/点赞由计数换算成网站同款文案。 */
+    private fun officialSocial(data: JSONObject): SeriesSocial {
+        var rating=0.0
+        data.optJSONArray("secondary_infos")?.objects()?.forEach { item ->
+            val content=item.str("content")
+            if(item.optInt("data_type",0)==4 || content.endsWith("分"))
+                Regex("^([0-9]+(?:\\.[0-9]+)?)分$").find(content)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it>0 }?.let { rating=it }
+        }
+        val followed=data.str("followed_cnt").toLongOrNull() ?: 0L
+        val favoriteText=if(followed>0) compactCount(followed.toString())+"收藏" else ""
+        var heatText=""
+        data.optJSONArray("series_sub_title_list")?.let { list ->
+            for(i in 0 until list.length()) {
+                val text=list.optString(i); val at=text.indexOf("热度值")
+                if(at>=0) { heatText=text.substring(at+3).trim().let { if(it.isNotEmpty()) it+"热度" else "" }; break }
+            }
+        }
+        val hot=data.str("hot_score").toLongOrNull() ?: 0L
+        if(heatText.isBlank() && hot>0) heatText=compactCount(hot.toString())+"热度"
+        val digg=data.str("digg_cnt").toLongOrNull() ?: 0L
+        return SeriesSocial(rating=rating,favoriteText=favoriteText,heatText=heatText,likeText=if(digg>0) compactCount(digg.toString()) else "")
+    }
+
     /** 详情公共部分：剧集列表 + 卡片 + 社交数；related/sameName 只有完整详情才需要（两者都要联网）。
-     *  [withFullEpisodes] 仅详情页传 true：官网匿名页只下发前 3 集，官方 detail 接口能补全；
-     *  feed 的 [detailLite] 不需要全量（起播只要第一集），避免滑一部剧就打一发官方接口。 */
+     *  优先官方详情接口（官网详情页被 acrawler 拦截时仍可用），失败再回落官网 HTML。
+     *  [withFullEpisodes] 仅官网 HTML 路径需要：匿名页只下发前 3 集，官方 detail 接口能补全；
+     *  官方详情接口本身已经带回全量分集。 */
     private fun detailCommon(id: String, withFullEpisodes: Boolean = false): Triple<Detail, String, JSONObject> {
         require(id.matches(Regex("[0-9]{1,30}")))
+        officialDetail(id)?.let { return Triple(it,"",JSONObject()) }
         // 404 大多是「已官宣未上线」的季（官方 plan feed 会列出、但网页详情页还没建），
         // 报成网络错误会误导用户去检查网络（2026-11-22 公路求生榜第四季实测）。
         val html=runCatching { text("$site/detail?series_id=$id") }.getOrElse { e->
@@ -707,7 +764,20 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
      *  造成「降级重试」闪屏后回落 360p（2026-11-21 真机实测）。 */
     fun streamFast(id: String, maxQuality: Int = 1080): StreamInfo = streamFromLadder(id,maxQuality)
 
-    private val ladderCache=HashMap<String,StreamLadder>()
+    /** 取址阶梯缓存。条目带 [StreamLadder.expireAt] 做被动失效，但 map 本身无上限：
+     *  长时间刷剧会单调增长（每条含完整分档与解密 key），低端电视堆压力大。
+     *  用 [LinkedHashMap] accessOrder LRU（同 [PlaybackModelCache] 的做法），超出上限
+     *  先清掉已过期的条目，仍超则逐出最久未访问的。 */
+    private val LADDER_CACHE_LIMIT=200
+    private val ladderCache=object : LinkedHashMap<String,StreamLadder>(32,0.75f,true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String,StreamLadder>?): Boolean {
+            val now=System.currentTimeMillis()/1000
+            if(size<=LADDER_CACHE_LIMIT) return false
+            val expired=entries.filter { it.value.expireAt<=now }.map { it.key }
+            if(expired.isNotEmpty()) { expired.forEach { remove(it) }; return false }
+            return size>LADDER_CACHE_LIMIT
+        }
+    }
 
     /** 官网 SEO 页 2026-11-27 起把分集 ID 换成 `v1_<base64url>`：官方取址接口不认这种 ID，
      *  但官网播放器调用的 `fallback-play-info` 能把它换成完整正片直链（实测 144 秒，
@@ -857,7 +927,19 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
             ?: tiers.lastOrNull { it.qNum>0 }
             ?: tiers.firstOrNull()
     }
-    private val compatCache=HashMap<String,StreamLadder>()
+    /** 兼容重取档位的短缓存，与 ladderCache 同限；ConcurrentHashMap 是因为 compatRescue
+     *  不经过 ladder() 的 @Synchronized 入口直接读写（普通 HashMap 存在并发窗口）。 */
+    private val compatCache=java.util.concurrent.ConcurrentHashMap<String,StreamLadder>()
+    private fun trimCompatCache() {
+        val now=clock()
+        val expired=compatCache.entries.filter { it.value.expireAt<=now }.map { it.key }
+        expired.forEach { compatCache.remove(it) }
+        val extra=compatCache.size-LADDER_CACHE_LIMIT
+        if(extra>0) {
+            val overflow=compatCache.entries.sortedBy { it.value.expireAt }.take(extra).map { it.key }
+            overflow.forEach { compatCache.remove(it) }
+        }
+    }
     private fun compatLadderTiers(id: String, maxQuality: Int): List<StreamInfo>? {
         val now=clock()
         compatCache[id]?.takeIf { it.expireAt>now && it.tiers.isNotEmpty() }?.let { return it.tiers }
@@ -867,7 +949,7 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         val tiersA=runCatching { tiersFromModel(model,maxQuality,compat=true) }.getOrNull().orEmpty()
         if(tiersA.isNotEmpty()) {
             ContentRepository.probeLog?.invoke("兼容重取(id=$id) 命中 ${tiersA.size} 档（fallback URL 兼容参数）")
-            compatCache[id]=StreamLadder(id,tiersA,now+1800)
+            compatCache[id]=StreamLadder(id,tiersA,now+1800); trimCompatCache()
             return tiersA
         }
         // 路径 B（实验性）：换发一次带兼容参数的模型请求——preload 先试（真机上活着的通道），
@@ -887,7 +969,7 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         }.getOrNull().orEmpty()
         if(tiersB.isNotEmpty()) {
             ContentRepository.probeLog?.invoke("兼容重取(id=$id) 命中 ${tiersB.size} 档（模型请求兼容参数）")
-            compatCache[id]=StreamLadder(id,tiersB,now+1800)
+            compatCache[id]=StreamLadder(id,tiersB,now+1800); trimCompatCache()
             return tiersB
         }
         ContentRepository.probeLog?.invoke("兼容重取(id=$id) 未换出可播档位，回落 vc2 软解/原提示")
