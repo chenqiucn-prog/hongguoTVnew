@@ -882,6 +882,11 @@ class MainActivity: Activity() {
         // 登录态供给相关推荐：plan/v1 相关视频（show_type=160）只有登录身份才下发。
         // 必须给完整凭证（Cookie + 账号设备身份），只给 Cookie 会因 did/iid 不配套被服务端当匿名。
         repository.loginCookieProvider={ accountManager.account }
+        // 取址形态记忆（上游 0.1.44）：把最近一次成功取址的形态（shapeKey）落盘，
+        // 重启后恢复；平台放行某条组合时，下一次取址直接命中，省掉一轮必然空响应的请求。
+        val shapePrefs=getSharedPreferences("playback-shape-v1", Context.MODE_PRIVATE)
+        repository.shapeMemory.restore(shapePrefs.getString("shape", null))
+        repository.shapeMemory.onChange { key -> shapePrefs.edit().putString("shape", key).apply() }
         accountManager.onAccountChanged={
             accountButton?.value=accountManager.accountLabel
             // 账号事件只在云端数据实际变化时才重建列表页：读取过程的每条状态文本

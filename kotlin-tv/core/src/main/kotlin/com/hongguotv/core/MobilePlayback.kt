@@ -50,6 +50,38 @@ internal object MobilePlayback {
     // V5 播放 POST 用 tt-ok 形态 + PGT-AN10/Android 12（PhoenixReadApi V5PlaybackUserAgent）；
     // video_tab GET 才用 Cronet 形态。此前两者混用，UA 也是错的一环。
     val UA: String get() = PlaybackProfiles.ua.playback
+    /** 旧版官方 Argus 播放客户端 UA（上游 0.1.44：`com.phoenix.read/71532`，与 V5 的 7.4.5.32 tt-ok 形态区分）。 */
+    val LEGACY_PLAYER_UA: String = "com.phoenix.read/71532 (linux; Android; 13; PGT-AN10) okhttp/3.12.13.20 tt-ok/3.12.13.20"
+    /** 旧版官方 Argus 取址宿主：`api5-normal-sinfonlineb` 为主，`hl` / `lf` 为轮换兜底。 */
+    val LEGACY_HOSTS: List<String> = listOf("api5-normal-sinfonlineb", "hl", "lf").map { "$it.fqnovel.com" }
+
+    /** 旧版 Argus 客户端的精简 query（与 [appQuery] 同形但 UA/版本指纹不同）。 */
+    private fun playerQuery(identity: PlaybackDeviceSession.Profile): Map<String, String> {
+        val v = identity.values
+        fun value(key: String, fallback: String) = v[key]?.takeIf { it.isNotBlank() } ?: fallback
+        return linkedMapOf(
+            "aid" to "8662", "app_name" to "novelread",
+            "version_code" to "71532", "version_name" to "7.1.5.32",
+            "update_version_code" to "71532", "manifest_version_code" to "71532",
+            "os" to "android", "ssmix" to "a",
+            "channel" to value("channel", "vivo_8662_64"),
+            "device_platform" to "android",
+            "device_type" to value("device_type", "PGT-AN10"),
+            "device_brand" to value("device_brand", "vivo"),
+            "os_version" to value("os_version", "12"), "os_api" to value("os_api", "31"),
+            "ac" to "wifi", "language" to "zh",
+            "host_abi" to value("host_abi", "arm64-v8a"),
+            "iid" to v.getValue("iid"), "cdid" to v.getValue("cdid"),
+            "device_id" to v.getValue("device_id"),
+        )
+    }
+
+    /** 旧版 Argus 客户端的头集合：tt-ok 形态 + 旧版本指纹。 */
+    private fun playerHeaders(): Map<String, String> = linkedMapOf(
+        "User-Agent" to LEGACY_PLAYER_UA,
+        "Accept" to "application/json",
+        "Accept-Language" to "zh-CN,zh;q=0.9",
+    )
     /** 完整 28 项 query，缺一项都可能落到空响应；设备字段一律取自注册画像，避免两套指纹。 */
     private fun query(identity: PlaybackDeviceSession.Profile): Map<String, String> {
         val v = identity.values
@@ -155,10 +187,8 @@ internal object MobilePlayback {
         // 这是 200+0 的直接原因（PhoenixReadApi 2026-11-23 9ba235c 实测口径）。
         val request = Request.Builder().url(signed.url)
             .header("User-Agent", if (currentApp) System.getProperty("http.agent", "okhttp/4.12.0") else UA)
-            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
-            .apply { if (!currentApp) header("X-XS-From-Web", "0") }
-            .apply { if (!currentApp) header("x-ss-dp", "8662") }
-            .apply { if (!currentApp) header("lc", "101") }
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Content-Encoding", "gzip")
             .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
             .apply { if (token.isNotBlank()) header("X-Tt-Token", token) }
@@ -213,7 +243,8 @@ internal object MobilePlayback {
         val signed = signer.signPlaybackV5(APP_HOST + CURRENT_MODEL_PATH, appQuery(identity), body)
         val request = Request.Builder().url(signed.url)
             .header("User-Agent", System.getProperty("http.agent", "okhttp/4.12.0"))
-            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Content-Encoding", "gzip")
             .apply { signed.headers.forEach { (key, value) -> header(key, value) } }
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -261,7 +292,8 @@ internal object MobilePlayback {
         val signed = signer.signPlaybackV5(APP_HOST + DETAIL_PATH, query(identity), body)
         val request = Request.Builder().url(signed.url)
             .header("User-Agent", UA)
-            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Content-Encoding", "gzip")
             .apply { signed.headers.forEach { (key, value) -> header(key, value) } }
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -344,7 +376,8 @@ internal object MobilePlayback {
         val signed = signer.signPlaybackV5(APP_HOST + PRELOAD_PATH, appQuery(identity), body)
         val request = Request.Builder().url(signed.url)
             .header("User-Agent", System.getProperty("http.agent", "okhttp/4.12.0"))
-            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Content-Encoding", "gzip")
             .apply { signed.headers.forEach { (key, value) -> header(key, value) } }
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -419,7 +452,9 @@ internal object MobilePlayback {
         http: OkHttpClient,
         signer: Signer,
         now: Long,
-        host: String = HOST,
+        host: String = "https://" + LEGACY_HOSTS.first(),
+        /** true = 走旧版 Argus 客户端（LEGACY_PLAYER_UA + 71532 指纹 + 真四头签名输入）；false = V5 tt-ok 形态。 */
+        legacy: Boolean = false,
         /** true = 兼容模型重取（2026-11-24）：query 附加 `codec_type=0 + force_codec=h264`。
          *  preload 通道对全 bvc2 剧的兼容重取可能整请求被空响应掉，而 video_tab 是空响应环境下
          *  唯一确认活着的通道——兼容重取失败后自动落到这里再试一次。 */
@@ -450,10 +485,17 @@ internal object MobilePlayback {
             "from_video_id" to "",
         )
         if (compatCodec) { values["codec_type"] = "0"; values["force_codec"] = "h264" }
-        val signed = signer.signPlaybackV5("$host$TAB_PATH", values, ByteArray(0))
+        val ua = if (legacy) LEGACY_PLAYER_UA else TAB_UA
+        val signed = if (legacy) {
+            // 旧版 Argus 真四头：签名输入仍是空字节（GET 无 body），但宿主/UA/版本指纹走 71532 一族。
+            val legacyValues = playerQuery(identity).plus(mapOf("video_id" to id, "video_id_type" to "0", "device_level" to "1"))
+            signer.signPlaybackV5("$host$TAB_PATH", legacyValues, ByteArray(0))
+        } else {
+            signer.signPlaybackV5("$host$TAB_PATH", values, ByteArray(0))
+        }
         val request = Request.Builder().url(signed.url).get()
-            .header("User-Agent", TAB_UA)
-            .header("Accept", "application/json; charset=utf-8")
+            .header("User-Agent", ua)
+            .header("Accept", "application/json")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .apply {
                 signed.headers.forEach { (key, value) -> header(key, value) }
@@ -483,6 +525,64 @@ internal object MobilePlayback {
         }
         if (text.isBlank()) {
             ContentRepository.probeLog?.invoke("video_tab 空响应（HTTP 200 / 0 字节）")
+            throw EmptyPlaybackResponseException()
+        }
+        return parse(text, id)
+    }
+
+    /** 旧版 Argus 客户端的 video_tab GET 取址（71532 指纹 + LEGACY_PLAYER_UA）。
+     *  与 [videoTab] 的 legacy 分支等价，独立成函数以便 [ContentRepository.legacyTabVideoModel] 直接调用。 */
+    fun legacyTabVideoModel(
+        id: String,
+        identity: PlaybackDeviceSession.Profile,
+        http: OkHttpClient,
+        signer: Signer,
+        now: Long,
+        host: String = "https://" + LEGACY_HOSTS.first(),
+    ): JSONObject? = videoTab(id, identity, http, signer, now, host, legacy = true)
+
+    /** 旧版 Argus 客户端的单集取址：`POST /novel/player/video_model/v1/`，71532 指纹 + LEGACY_PLAYER_UA。
+     *  与 [videoModelCurrent] 的差异：宿主走 [LEGACY_HOSTS]，签名输入与头集合走 [playerQuery]/[playerHeaders]。 */
+    fun legacyPostModel(
+        id: String,
+        identity: PlaybackDeviceSession.Profile,
+        http: OkHttpClient,
+        signer: Signer,
+        now: Long,
+    ): JSONObject? {
+        if (!id.matches(Regex("[0-9]{1,30}"))) return null
+        val payload = """{"video_id":"$id","biz_param":{"detail_page_version":0,"device_level":2,"disable_digg_stat":false,"disable_video_relate_book":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024}}"""
+        val body = gzip(payload.toByteArray(Charsets.UTF_8))
+        val host = "https://" + LEGACY_HOSTS.first()
+        val signed = signer.signPlaybackV5("$host$CURRENT_MODEL_PATH", playerQuery(identity), body)
+        val request = Request.Builder().url(signed.url)
+            .header("User-Agent", LEGACY_PLAYER_UA)
+            .header("Accept", "application/json")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .header("Content-Encoding", "gzip")
+            .apply { signed.headers.forEach { (key, value) -> header(key, value) } }
+            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val text = try {
+            val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+            RequestScope.execute(transport.newCall(request)) { response ->
+                if (response.code == 429) throw PlaybackRateLimitedException(ContentRepository.retryAfterMs(response))
+                if (!response.isSuccessful) throw IOException("legacy 单集模型请求失败（HTTP ${response.code}）")
+                response.body?.string().orEmpty()
+            }
+        } catch (limited: PlaybackRateLimitedException) {
+            throw limited
+        } catch (problem: java.io.InterruptedIOException) {
+            throw problem
+        } catch (problem: IOException) {
+            ContentRepository.probeLog?.invoke("legacy 单集模型请求失败 ${problem.message}")
+            return null
+        } catch (problem: RuntimeException) {
+            ContentRepository.probeLog?.invoke("legacy 单集模型请求异常 ${problem.message}")
+            return null
+        }
+        if (text.isBlank()) {
+            ContentRepository.probeLog?.invoke("legacy 单集模型空响应（HTTP 200 / 0 字节）")
             throw EmptyPlaybackResponseException()
         }
         return parse(text, id)
