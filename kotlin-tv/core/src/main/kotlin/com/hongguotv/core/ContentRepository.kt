@@ -563,151 +563,106 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         return ids
     }
     /**
-     * 官方详情接口（`video_detail/v1`）直接构造详情。
-     *
-     * 2026-12-16 起官网 `/detail?series_id=…` 被 acrawler 反爬挑战拦截：非浏览器客户端只能拿到
-     * 验证码中间页（`__ac_nonce` + `_$jsvmprt` 混淆脚本，没有 `_ROUTER_DATA`），继续解析 HTML 只会
-     * 报「页面没有内容数据」。官方 App 同款签名接口仍正常下发剧名/封面/简介/标签/全量分集/评分等，
-     * 改由它作为详情首选数据源；接口失败返回 null，由调用方回落到官网 HTML。
-     */
-    private fun officialDetail(id: String): Detail? {
-        val data=try {
-            MobilePlayback.videoDetailData(id,playbackSession.profile(http),http,signer,clock())
-        } catch (canceled: java.io.InterruptedIOException) {
-            throw canceled
-        } catch (problem: Exception) {
-            null
-        } ?: return null
-        val rows=data.optJSONArray("video_list") ?: return null
-        val episodes=(0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.str("vid")?.takeIf { vid -> vid.matches(EPISODE_ID) } }.distinct()
-        if(episodes.isEmpty()) return null
-        val title=seriesTitle(data.str("series_title"))
-        if(title.isBlank()) return null
-        val tags=runCatching {
-            val raw=data.opt("category_schema")
-            val array=when(raw) { is JSONArray -> raw; is String -> JSONArray(raw); else -> null } ?: return@runCatching emptyList<String>()
-            array.objects().mapNotNull { it.str("name").takeIf { name -> name.isNotBlank() } }
-        }.getOrDefault(emptyList())
-        val count=data.optInt("episode_cnt",0)
-        val badge=data.str("episode_right_text").ifEmpty { if(count>0) "全 $count 集" else "" }
-        val series=Series(id,title,cleanUrl(data.str("series_cover")),data.str("series_intro"),badge,tags.take(5).joinToString(" · "))
-        return Detail(series,episodes,social=officialSocial(data))
-    }
-
-    /** 官方详情接口的社交数：评分来自 `secondary_infos` 的「9.4分」，收藏/热度/点赞由计数换算成网站同款文案。 */
-    private fun officialSocial(data: JSONObject): SeriesSocial {
-        var rating=0.0
-        data.optJSONArray("secondary_infos")?.objects()?.forEach { item ->
-            val content=item.str("content")
-            if(item.optInt("data_type",0)==4 || content.endsWith("分"))
-                Regex("^([0-9]+(?:\\.[0-9]+)?)分$").find(content)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it>0 }?.let { rating=it }
+     * 官方 App 目录接口：`GET /reading/bookapi/directory/all_items/v/?book_id=…`
+     * 返回 `data.item_data_list[].item_id`，是当前完整且可播放的分集来源（上游果映 TV 同款）。
+     * 任一集缺失都不能跳过，否则集号和续播位置会错位；调用方据空列表回退。
+     * （上游 0.37.7 ae428ca9 口径；2026-12-19 实测 3 个 host 全部 200 + 40KB 全量分集。） */
+    private fun directoryEpisodes(seriesId: String): List<String> {
+        if(!seriesId.matches(Regex("[0-9]{1,30}"))) return emptyList()
+        val profile=runCatching { playbackSession.profile(http) }.getOrNull() ?: return emptyList()
+        val v=profile.values
+        if(v["iid"]==null || v["cdid"]==null || v["device_id"]==null) return emptyList()
+        fun vv(k:String,f:String)=v[k]?.takeIf{it.isNotBlank()}?:f
+        val values=linkedMapOf(
+            "aid" to "8662","app_name" to "novelread","version_code" to "74532","version_name" to "7.4.5.32",
+            "channel" to vv("channel","update_64"),"device_platform" to "android","device_type" to vv("device_type","25053RT47C"),
+            "device_brand" to vv("device_brand","Redmi"),"os_version" to vv("os_version","16"),"os_api" to vv("os_api","36"),
+            "iid" to v.getValue("iid"),"cdid" to v.getValue("cdid"),"device_id" to v.getValue("device_id"),"book_id" to seriesId)
+        for(host in listOf("https://api5-normal-sinfonlinea.fqnovel.com","https://api5-normal-sinfonlinec.fqnovel.com","https://api5-normal-hl.fqnovel.com")) {
+            try {
+                val signed=signer.sign("$host/reading/bookapi/directory/all_items/v/",values)
+                val builder=Request.Builder().url(signed.url)
+                signed.headers.forEach { (k,value)-> builder.header(k,value) }
+                val txt=RequestScope.execute(http.newCall(builder.get().build())) { r ->
+                    if(!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                    r.body?.string().orEmpty()
+                }
+                if(txt.isBlank()) continue
+                val root=JSONObject(txt)
+                if(root.optInt("code",-1)!=0) continue
+                val list=root.optJSONObject("data")?.optJSONArray("item_data_list") ?: continue
+                val ids=(0 until list.length()).map { list.optJSONObject(it)?.optString("item_id","") ?: "" }
+                if(ids.isEmpty() || ids.any { it.isEmpty() || !it.matches(EPISODE_ID) } || ids.distinct().size!=ids.size) continue
+                return ids
+            } catch (e: Exception) { if(Thread.currentThread().isInterrupted) throw e }
         }
-        val followed=data.str("followed_cnt").toLongOrNull() ?: 0L
-        val favoriteText=if(followed>0) compactCount(followed.toString())+"收藏" else ""
-        var heatText=""
-        data.optJSONArray("series_sub_title_list")?.let { list ->
-            for(i in 0 until list.length()) {
-                val text=list.optString(i); val at=text.indexOf("热度值")
-                if(at>=0) { heatText=text.substring(at+3).trim().let { if(it.isNotEmpty()) it+"热度" else "" }; break }
-            }
-        }
-        val hot=data.str("hot_score").toLongOrNull() ?: 0L
-        if(heatText.isBlank() && hot>0) heatText=compactCount(hot.toString())+"热度"
-        val digg=data.str("digg_cnt").toLongOrNull() ?: 0L
-        return SeriesSocial(rating=rating,favoriteText=favoriteText,heatText=heatText,likeText=if(digg>0) compactCount(digg.toString()) else "")
+        return emptyList()
     }
-
     /** 详情公共部分：剧集列表 + 卡片 + 社交数；related/sameName 只有完整详情才需要（两者都要联网）。
-     *  优先官方详情接口（官网详情页被 acrawler 拦截时仍可用），失败再回落官网 HTML。
-     *  [withFullEpisodes] 仅官网 HTML 路径需要：匿名页只下发前 3 集，官方 detail 接口能补全；
-     *  官方详情接口本身已经带回全量分集。 */
+     *  官方目录接口（完整数字分集）优先于官网匿名页的前 3 集 vid_list（上游 0.37.7 口径），
+     *  避免官网页面恢复后（验证码解除）又退回只剩 3 集；官网失效时用卡片元信息 + 目录接口分集兜底。 */
     private fun detailCommon(id: String, withFullEpisodes: Boolean = false, known: Series? = null): Triple<Detail, String, JSONObject> {
         require(id.matches(Regex("[0-9]{1,30}")))
-        // 分集优先读官方「目录接口」（上游 0.37.7 ae428ca9）：完整数字分集，不受官网 SEO 3 集
-        // vid_list 限制（2026-11-27 起匿名页只下发前 3 集，导致「只能选到前三集」）。
-        // 目录接口失败/空响应时回落官网 HTML；官网 HTML 也失败时，用目录接口的分集 +
-        // 已知 Series 元信息（卡片/搜索/详情路由带来的）兜底，不让整页报错。
-        directoryDetail(id)?.let { d ->
-            val detail=if(known!=null) Detail(known.copy(badge=d.series.badge,tags=d.series.tags),d.episodes,social=d.social) else d
-            return Triple(detail,"",JSONObject())
+        // 官方目录接口（完整数字分集）优先于官网匿名的前 3 集 vid_list（上游 tsukiyo-zero 同口径）。
+        val dir = if (withFullEpisodes) directoryEpisodes(id) else emptyList()
+        val parsed=runCatching {
+            // 404 大多是「已官宣未上线」的季（官方 plan feed 会列出、但网页详情页还没建），
+            // 报成网络错误会误导用户去检查网络（2026-11-22 公路求生榜第四季实测）。
+            val html=try { text("$site/detail?series_id=$id") } catch(e: Exception) {
+                throw IOException(if(e.message.orEmpty().contains("HTTP 404")) "该季暂未上线，等官方放出后再来" else e.message, e)
+            }
+            val loader=extractRouter(html).getJSONObject("loaderData")
+            val o=loader.optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
+            val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
+            var episodes=(0 until raw.length()).map { raw.getString(it) }
+            // 2026-11-27 起官网匿名页只下发前 3 集（实测 6 部剧全 3/60+）。
+            // 分集以官方目录接口为准；目录接口失败时才退回官网 3 集 + video_detail/v1 补全。
+            if(withFullEpisodes) {
+                val full=dir.takeIf { it.size>=episodes.size } ?: fullEpisodes(id)?.takeIf { it.size>episodes.size }
+                if(full!=null) episodes=full
+            }
+            if(episodes.isEmpty() || episodes.any { !it.matches(EPISODE_ID) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
+            val series=card(o).copy(id=id)
+            val social=social(loader.optJSONObject("detail_page")?.optJSONObject("seriesSocialInfo"))
+            Triple(Detail(series,episodes,social=social),html,o)
         }
-        // 404 大多是「已官宣未上线」的季（官方 plan feed 会列出、但网页详情页还没建），
-        // 报成网络错误会误导用户去检查网络（2026-11-22 公路求生榜第四季实测）。
-        val html=runCatching { text("$site/detail?series_id=$id") }.getOrElse { e->
-            throw IOException(if(e.message.orEmpty().contains("HTTP 404")) "该季暂未上线，等官方放出后再来" else e.message, e)
-        }
-        val loader=extractRouter(html).getJSONObject("loaderData")
-        val o=loader.optJSONObject("detail_page")?.optJSONObject("seriesDetail") ?: throw IOException("剧集详情暂不可用")
-        val raw=o.optJSONArray("vid_list") ?: throw IOException("分集暂不可用")
-        var episodes=(0 until raw.length()).map { raw.getString(it) }
-        // 2026-11-27 起官网匿名页只下发前 3 集（实测 6 部剧全 3/60+）；详情页用官方 detail 接口补全。
-        // 官方接口失败/空响应时保留官网这 3 集，不把整页打成「分集数据异常」。
-        val declared=o.optInt("episode_cnt",o.optJSONObject("series_episode_info")?.optInt("episode_cnt",0) ?: 0)
-        if(withFullEpisodes && declared>episodes.size)
-            fullEpisodes(id)?.takeIf { it.size>episodes.size }?.let { episodes=it }
-        if(episodes.isEmpty() || episodes.any { !it.matches(EPISODE_ID) } || episodes.distinct().size!=episodes.size) throw IOException("分集数据异常")
-        val series=card(o).copy(id=id)
-        val social=social(loader.optJSONObject("detail_page")?.optJSONObject("seriesSocialInfo"))
-        return Triple(Detail(series,episodes,social=social),html,o)
+        parsed.getOrNull()?.let { return it }
+        // 官网详情页失效（抓不到 / 验证码中间页 / 结构变化）：卡片元信息 + 官方目录接口分集，
+        // 与上游果映 TV 的 resolveDetail 一致，网页验证码不再阻塞进入详情与播放。
+        val episodes=if(dir.isNotEmpty()) dir else (if(withFullEpisodes) fullEpisodes(id) ?: emptyList() else emptyList())
+        // 只拿到 id 的调用方（收藏/历史/播放页续播等）没有卡片元信息，也允许回退：
+        // 剧名留空由上层决定展示，剧集列表必须可用，否则无法播放（上游 resolveDetail 同口径）。
+        if(episodes.isNotEmpty()) return Triple(Detail((known ?: Series(id,"")).copy(id=id),episodes),"",JSONObject())
+        val failure=parsed.exceptionOrNull()
+        throw IOException(failure?.message ?: "剧集详情暂不可用", failure)
     }
 
-    /** 官方「目录接口」详情：`video_detail/v1` 的 `video_data`（全量分集 + 剧名/封面/简介/标签/社交数）。
-     *  上游 0.37.7 ae428ca9 修复「又只剩 3 集」：官网 SEO 匿名页固定只给前 3 集 vid_list，
-     *  而官方目录接口按剧返回全量分集（实测 79/84/78 集不等）；接口失败/空响应返回 null，
-     *  调用方回落官网 HTML。10 分钟缓存（[detailApiCache]），同一部剧不重复打接口。
-     *  返回 Detail（series 元信息从 video_data 重建），不再只给裸分集列表——
-     *  否则详情路由（卡片/搜索带来的 [known] 为空）只能拿到空标题，详情页显示异常。 */
-    private fun directoryDetail(seriesId: String): Detail? {
-        synchronized(detailApiCache) {
-            detailApiCache[seriesId]?.takeIf { clock()-it.first<600_000 }?.let { return Detail(seriesOf(seriesId), it.second) }
-        }
-        val data=try {
-            MobilePlayback.videoDetailData(seriesId,playbackSession.profile(http),http,signer,clock())
-        } catch (canceled: java.io.InterruptedIOException) {
-            throw canceled
-        } catch (problem: Exception) {
-            null
-        } ?: return null
-        val rows=data.optJSONArray("video_list") ?: return null
-        val episodes=(0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.str("vid")?.takeIf { vid -> vid.matches(EPISODE_ID) } }.distinct()
-        if(episodes.isEmpty()) return null
-        synchronized(detailApiCache) {
-            detailApiCache[seriesId]=clock() to episodes
-            while(detailApiCache.size>100) detailApiCache.remove(detailApiCache.keys.first())
-        }
-        val title=seriesTitle(data.str("series_title"))
-        if(title.isBlank()) return null
-        val tags=runCatching {
-            val raw=data.opt("category_schema")
-            val array=when(raw) { is JSONArray -> raw; is String -> JSONArray(raw); else -> null } ?: return@runCatching emptyList<String>()
-            array.objects().mapNotNull { it.str("name").takeIf { name -> name.isNotBlank() } }
-        }.getOrDefault(emptyList())
-        val badge=data.str("episode_right_text").ifEmpty { val count=data.optInt("episode_cnt",0); if(count>0) "全 $count 集" else "" }
-        val series=Series(seriesId,title,cleanUrl(data.str("series_cover")),data.str("series_intro"),badge,tags.take(5).joinToString(" · "))
-        return Detail(series,episodes,social=officialSocial(data))
-    }
-    private fun seriesOf(seriesId: String)=Series(seriesId,"")
     /** Feed 起播用的轻量详情：只要剧集列表和社交数，跳过 related/sameName 的补季扫描
      *  （sameName 会并发连发多次网站搜索，feed 滑动换剧完全用不到，白耗 1-2 秒）。 */
     open fun detailLite(id: String): Detail = detailCommon(id).first
-    /** 自由刷剧详情：和 [detailLite] 一样跳过 related/sameName 的补季扫描，但用官方 detail
-     *  接口补齐全量分集。2026-11-27 起官网匿名页只发前 3 集，feed 里第 3 集就会被当成最后一集，
+    /** 自由刷剧详情：和 [detailLite] 一样跳过 related/sameName 的补季扫描，但用官方
+     *  目录接口补齐全量分集。2026-11-27 起官网匿名页只发前 3 集，feed 里第 3 集就会被当成最后一集，
      *  连播/换集都够不到后面；补全失败时保留官网这 3 集，不影响起播。
-     *  预取在后台线程做，10 分钟缓存，同一部剧不会重复打接口。 */
-    open fun detailFeed(id: String): Detail = detailCommon(id, withFullEpisodes = true).first
-    fun detail(id: String): Detail {
-        val (base,html,o)=detailCommon(id,true)
+     *  预取在后台线程做，同一部剧不会重复打接口。 */
+    open fun detailFeed(id: String): Detail = detailFeed(Series(id, ""))
+    open fun detailFeed(series: Series): Detail = detailCommon(series.id, withFullEpisodes = true, known = series).first
+    /** 完整详情：[series] 是入口卡片带来的元信息（标题/封面/简介），官网详情页失效时
+     *  由它 + 官方目录接口分集拼出详情（上游 0.37.7 口径）。 */
+    fun detail(id: String): Detail = detail(Series(id, ""))
+    fun detail(series: Series): Detail {
+        val (base,html,o)=detailCommon(series.id,true,series)
         // 相关推荐双层：官方 plan/v1（from=select_panel_recommend，show_type=160）为主；
         // 匿名身份常拿不到 160 cell（只回通用 401「更多好剧」），此时回落官网详情页内嵌
         // related_list（本身就是按剧下发的真·相关推荐，匿名最优解）。登录态接入后 160 才稳定出现。
-        val related=runCatching { planRelated(id) }.getOrElse { emptyList() }.ifEmpty { related(html,base.series) }
+        val related=runCatching { planRelated(series.id) }.getOrElse { emptyList() }
+            .ifEmpty { if(html.isNotEmpty()) related(html,base.series) else emptyList() }
         // 系列剧双层（上游 openhongguo Seasons 同链路）：官方 plan feed
         // （from=single_col_same_ip_series，show_type=547，列出全部季含未上线的）为主，
         // 命中即省掉 sameName 的搜索推断风暴（净减请求）；plan 没给 547 行时回落
         // 原有同名推断（网页 related_list 同名兄弟 + collectSeasons 搜索）。
         // album_detail 接口（上游第 2 层）不接：album_id 只在原生详情 API 下发，网页拿不到。
-        val seasons=runCatching { planSeries(id) }.getOrElse { emptyList() }
-            .ifEmpty { sameName(base.series,related) }
+        val seasons=runCatching { planSeries(series.id) }.getOrElse { emptyList() }
+            .ifEmpty { if(html.isNotEmpty()) sameName(base.series,related) else emptyList() }
             .filter { it.id!=base.series.id }
         return base.copy(related=related,sameName=seasons)
     }
@@ -1300,31 +1255,10 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
      *  所以它一直返回空正文——这才是「tab 兜底从来没成功过」的真正原因。
      *  每台身份只打一台主机（2026-11-23 请求预算），签名与解析都在 [MobilePlayback.videoTab]。 */
     internal fun tabVideoModel(id: String, identity: PlaybackDeviceSession.Profile, level: Int = 1, preferAlt: Boolean = false): JSONObject? {
-        // 上游 0.1.44：video_tab 是 LEGACY 宿主（api5-normal-sinfonlineb）+ 旧 Argus 指纹（71532）。
-        // 与 V5 tt-ok 形态（reading.snssdk.com / 74532）分属两套协议，不能混用。
-        val host = "https://" + MobilePlayback.LEGACY_HOSTS.first()
-        val model = MobilePlayback.legacyTabVideoModel(id, identity, http, signer, clock(), host) ?: return null
-        return model.put(ROUTE_KEY, "video_tab|" + host.removePrefix("https://").substringBefore('/'))
-    }
-
-    /** 旧版 Argus 客户端取址（上游 0.1.44）：单集 POST + video_tab GET，71532 指纹 + LEGACY_PLAYER_UA。
-     *  作为形态矩阵的兜底分支：V5 形态全空时，用旧官方真实路径再试一轮。 */
-    private fun legacyPlaybackRequest(id: String, identity: PlaybackDeviceSession.Profile, level: Int, preferAlt: Boolean): JSONObject? {
-        // 先试单集 POST（71532），再试 video_tab GET（71532）。
-        val post = try {
-            MobilePlayback.legacyPostModel(id, identity, http, signer, clock())
-        } catch (blanked: EmptyPlaybackResponseException) {
-            probeLog?.invoke("legacy 单集 POST 空响应")
-            null
-        }
-        if (post != null) return post.put(ROUTE_KEY, "legacy|video_model")
-        val tab = try {
-            tabVideoModel(id, identity, level, preferAlt)
-        } catch (blanked: EmptyPlaybackResponseException) {
-            probeLog?.invoke("legacy video_tab 空响应")
-            null
-        }
-        return tab
+        // preferAlt：重试诊断用，优先探测备用主机（上游 PlayRetryPlan.hosts：b 为主，hl 兜底）。
+        val host = if (preferAlt) MobilePlayback.LEGACY_HOSTS[1] else MobilePlayback.LEGACY_HOSTS.first()
+        val model = MobilePlayback.videoTab(id, identity, http, signer, clock(), host) ?: return null
+        return model.put(ROUTE_KEY, "video_tab|" + host)
     }
     /** 播放模型：官方现用 `/novel/player/video_model/v1/`（旧参数格式）。
      *  2026-11-20 下午 `multi_video_model/player/v1` 对所有身份/版本/参数组合一律返 200+0，
@@ -1351,117 +1285,156 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         if(route.isNotEmpty()) goodRoute=route to clock()
     }
 
-    /** 取址形态记忆（上游 0.1.44）：持久化到 prefs playback-shape-v1，由 [MainActivity] 注入 restore/onChange。
-     *  记录最近一次「成功取到模型」的 shapeKey；下一轮取址把它提到矩阵最前。
-     *  跨模块（app）访问走 [shapeMemory] 公开代理。 */
-    internal val playbackShapeMemory = PlaybackShapeMemory()
-
-    /** app 模块（MainActivity）跨模块访问形态记忆的公开入口。 */
-    val shapeMemory: PlaybackShapeMemory get() = playbackShapeMemory
-
-    /** 同身份取址失败后的退避窗（30s），避免矩阵 9 条全空时立即重打一轮触发限流。 */
-    @Volatile private var lastIdentityRotateAt: Long = 0L
-    private val IDENTITY_ROTATE_GUARD_MS = 30_000L
-    /** 取址形态矩阵（上游 0.1.44 修复，对齐 jycao2 0.37.7）。
-     *
-     *  官方 /novel/player/ 取址接口族长期对「路径 × 签名器」组合敏感：同一条接口换签名器、或
-     *  换一个版本指纹，结果可能完全不同。历史上 9.7MB 的「限流」误报根因正是：本地一直用
-     *  「单集形态」去请求，命中官方拒绝/空体路径。0.1.44 起把「路径 × 签名器」拆成可记忆、
-     *  可轮转的矩阵，避免把单点失败误报成限流，并把官方真实使用的旧签名形态（argus 真四头）
-     *  一并保留为兜底。
-     *
-     *  形态记忆（[playbackShapeMemory]）只记录「最近一次成功」的 shapeKey，不持久化敏感数据；
-     *  下一轮取址把成功形态提到矩阵最前，省掉必然空响应的请求。
-     *
-     *  请求预算：V5 三条（单集/preload/player）+ ARGUS 两条（legacy 单集/legacy tab）= 5 发；
-     *  身份上限 2 台（MAX_IDENTITY_RESETS=1）。最坏 5+5=10 发，仍远低于旧的 12 发。 */
+    /** 上次换匿名身份的时刻：30 秒内不重复注册（对齐上游 emptyPlaybackRotated 的 30s 冷却）。 */
+    @Volatile private var lastIdentityRotateAt=0L
+    /** 按形态矩阵取址（对齐上游 tsukiyo-zero 0.1.44 / jycao2 0.37.7）：
+     *  - 优先尝试上次成功的形态（[PlaybackShapeMemory]，object 级、app 层接到偏好存储），
+     *    其余按完整候选矩阵依次兜底；
+     *  - 每台身份每条形态各 1 发，全部失败才换一台匿名设备重试一次（30 秒内不重复注册）；
+     *  - 只有全部空响应才进入「限流」冷却（交给播放页倒计时恢复）；非空失败直接抛最后一条错误，
+     *    不再把错误码/格式异常误报成「官方接口限流中」。 */
     private fun fetchVideoModel(id: String, level: Int = 1, preferAlt: Boolean = false, quiet: Boolean = false): JSONObject {
         var resets = 0
         while (true) {
             val identity = playbackSession.profile(http)
-            val routeBudget = resets == 0
-            try {
-                var anyBlank = false
-                var model: JSONObject? = null
-                val shapes = playbackShapeMemory.ordered()
-                for (shape in shapes) {
-                    if (model != null) break
-                    when (shape.path) {
-                        PlaybackPath.V5_SINGLE -> {
-                            model = try {
-                                MobilePlayback.videoModelCurrent(id, identity, http, signer, clock())
-                                    ?.put(ROUTE_KEY, "video-model-v5")
-                            } catch (blanked: EmptyPlaybackResponseException) {
-                                anyBlank = true
-                                probeLog?.invoke("video_model/v1 空响应")
-                                null
-                            }
-                        }
-                        PlaybackPath.V5_PRELOAD -> {
-                            model = try {
-                                MobilePlayback.model(id, identity, http, signer, clock(), 4, MobilePlayback.PATH,
-                                    currentApp = true)?.put(ROUTE_KEY, "video-model-preload-v5")
-                            } catch (blanked: EmptyPlaybackResponseException) {
-                                anyBlank = true
-                                probeLog?.invoke("preload/v1 空响应")
-                                null
-                            }
-                        }
-                        PlaybackPath.V5_PLAYER -> {
-                            if (!routeBudget) continue
-                            model = try {
-                                MobilePlayback.model(id, identity, http, signer, clock(), 4, MobilePlayback.PATH)
-                                    ?.put(ROUTE_KEY, "video-model-player-v5")
-                            } catch (blanked: EmptyPlaybackResponseException) {
-                                anyBlank = true
-                                probeLog?.invoke("player/v1 空响应")
-                                null
-                            }
-                        }
-                        PlaybackPath.LEGACY_SINGLE -> {
-                            if (!routeBudget) continue
-                            // LEGACY 形态：单集 POST 优先，失败再 video_tab GET（与旧版 4 发预算一致）。
-                            model = legacyPlaybackRequest(id, identity, level, preferAlt)
-                        }
-                        PlaybackPath.LEGACY_TAB -> {
-                            // LEGACY_TAB 是 LEGACY_SINGLE 的后续步骤，不单独发请求。
-                            continue
-                        }
-                    }
-                }
-                if (model != null) {
+            val shapes = if (quiet) PlaybackShapeMemory.order().take(2) else PlaybackShapeMemory.order()
+            var lastError: IOException? = null
+            var allEmpty = true
+            for (shape in shapes) {
+                if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("播放请求已取消")
+                try {
+                    val model = requestShape(shape, id, identity, preferAlt)
+                    PlaybackShapeMemory.success(shape)
                     clearPlaybackCooldown()
-                    val routed = if (model.has(ROUTE_KEY)) model else model.put(ROUTE_KEY, "video-model-v5")
-                    rememberRoute(routed)
-                    // 记忆成功形态，下一轮提到矩阵最前。
-                    val routeKey = routed.optString(ROUTE_KEY)
-                    val shapeKey = when {
-                        routeKey.startsWith("video_model/v1") || routeKey == "video-model-v5" -> "video-model-v5:V5"
-                        routeKey == "video-model-preload-v5" -> "video-model-preload-v5:V5"
-                        routeKey == "video-model-player-v5" -> "video-model-player-v5:V5"
-                        else -> "video-model-legacy:ARGUS" // legacy 单集 + tab 都归到 legacy 形态
-                    }
-                    val matched = PlaybackShapes.byKey(shapeKey) ?: PlaybackShapes.ALL.first()
-                    playbackShapeMemory.markSuccess(matched)
-                    probeLog?.invoke("取址命中 id=$id route=$routeKey shape=$shapeKey")
-                    return routed
+                    rememberRoute(model)
+                    probeLog?.invoke("取址命中 id=$id route=${shape.label}")
+                    return model
+                } catch (limited: PlaybackRateLimitedException) {
+                    if (quiet) throw IOException("限流（预取静默跳过）")
+                    limitPlaybackCooldown(limited.retryAfterMs)
+                    throw tripPlaybackCooldown()
+                } catch (blanked: EmptyPlaybackResponseException) {
+                    PlaybackShapeMemory.failure(shape)
+                    lastError = blanked
+                    probeLog?.invoke("${shape.label} 空响应")
+                } catch (problem: IOException) {
+                    if (problem is java.io.InterruptedIOException) throw problem
+                    allEmpty = false
+                    PlaybackShapeMemory.failure(shape)
+                    lastError = problem
+                    probeLog?.invoke("${shape.label} 失败 ${problem.message}")
                 }
-                if (anyBlank) probeLog?.invoke("形态矩阵全空 → 换匿名身份重试")
-                if (quiet) throw IOException("取址未命中（预取静默跳过）")
-                if (resets >= MAX_IDENTITY_RESETS) {
-                    // 非空失败（错误码/解析不到）不再误报限流——这是形态矩阵的核心修复。
-                    probeLog?.invoke("形态矩阵全空 + 身份用尽 → 报取址失败（非限流）")
-                    throw IOException("取址未命中：形态矩阵全空且无剩余身份（非限流）")
-                }
-                resets++
-                probeLog?.invoke("形态矩阵未命中 → 换匿名身份重试（第 $resets 次）")
-                playbackSession.renew(http)
-            } catch (limited: PlaybackRateLimitedException) {
-                if (quiet) throw IOException("限流（预取静默跳过）")
-                limitPlaybackCooldown(limited.retryAfterMs)
-                throw tripPlaybackCooldown()
             }
+            // 预取只是优化，不能替用户消耗身份额度，也不能因此锁死正片。
+            if (quiet) throw IOException("取址未命中（预取静默跳过）")
+            val now = clock()
+            if (resets < MAX_IDENTITY_RESETS && now - lastIdentityRotateAt >= IDENTITY_ROTATE_GUARD_MS) {
+                resets++
+                lastIdentityRotateAt = now
+                probeLog?.invoke((if (allEmpty) "空响应" else "接口未下发模型") + " → 换匿名身份重试（第 $resets 次）")
+                playbackSession.renew(http)
+                continue
+            }
+            if (allEmpty) throw tripPlaybackCooldown()
+            throw lastError ?: IOException("播放接口暂不可用")
         }
+    }
+
+    /** 按形态分发到对应的请求实现，返回可播模型（缺 video_list 且无 fallback_api 视为失败）。 */
+    private fun requestShape(shape: PlaybackShape, id: String, identity: PlaybackDeviceSession.Profile, preferAlt: Boolean): JSONObject {
+        val model = when (shape.signer) {
+            PlaybackSignerKind.V5 -> when (shape.path) {
+                PlaybackPath.POST_VIDEO_MODEL -> MobilePlayback.videoModelCurrent(id, identity, http, signer, clock())
+                PlaybackPath.POST_PRELOAD -> MobilePlayback.model(id, identity, http, signer, clock(), deviceLevel = 2, currentApp = true)
+                PlaybackPath.GET_VIDEO_TAB -> tabVideoModel(id, identity, 1, preferAlt)
+                PlaybackPath.POST_PLAYER, PlaybackPath.POST_V1 ->
+                    MobilePlayback.model(id, identity, http, signer, clock(), deviceLevel = 1, path = "/" + shape.path.segment)
+            }
+            PlaybackSignerKind.ARGUS -> when (shape.path) {
+                PlaybackPath.GET_VIDEO_TAB -> legacyTabVideoModel(id, identity)
+                else -> legacyPostModel(id, identity, "/" + shape.path.segment)
+            }
+        } ?: throw IOException("播放信息格式异常")
+        if ((model.optJSONArray("video_list")?.length() ?: 0) == 0 && !model.has("fallback_api"))
+            throw IOException("播放信息没有可用资源")
+        // GET video_tab 自带 `video_tab|主机` 标记（诊断用），别覆盖成纯形态名。
+        if (shape.signer == PlaybackSignerKind.V5 && shape.path == PlaybackPath.GET_VIDEO_TAB && model.has(ROUTE_KEY))
+            return model
+        return model.put(ROUTE_KEY, shape.label)
+    }
+
+    /** 旧签名形态（播放器真四头，非 V5）：`POST <host>/<segment>`，body 用 1004 分组地图。 */
+    private fun legacyPostModel(id: String, identity: PlaybackDeviceSession.Profile, segment: String): JSONObject? {
+        val payload = """{"biz_param":{"detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,"need_mp4_align":false,"use_os_player":false,"use_server_dns":false,"video_platform":1024},"mixed_video_id_map":{"1004":["$id"]}}""".toByteArray(Charsets.UTF_8)
+        val host = MobilePlayback.LEGACY_HOSTS.first()
+        val request = legacyPlaybackRequest("https://$host$segment", identity, emptyMap(), payload)
+        val text = executeLegacy(request)
+        if (text.isBlank()) throw EmptyPlaybackResponseException()
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: throw IOException("播放信息格式异常")
+        val code = root.optInt("Code", root.optInt("code", 0))
+        if (code != 0) throw IOException("播放接口暂不可用（错误码 $code）")
+        val map = root.optJSONObject("data") ?: throw IOException("播放信息为空")
+        val row = map.optJSONObject(id) ?: throw IOException("播放信息未包含指定剧集")
+        val raw = row.opt("video_model") ?: row
+        return when (raw) {
+            is JSONObject -> raw
+            is String -> runCatching { JSONObject(raw) }.getOrNull()
+            else -> null
+        }
+    }
+
+    /** 旧签名 GET video_tab（上游 tabVideoModel 的 ARGUS 形态）。 */
+    private fun legacyTabVideoModel(id: String, identity: PlaybackDeviceSession.Profile): JSONObject? {
+        val extra = mapOf(
+            "video_id" to id, "video_id_type" to "0", "device_level" to "1",
+            "need_all_video_definition" to "1", "need_mp4_align" to "0",
+            "use_os_player" to "0", "video_platform" to "1024", "source" to "0",
+            "from_video_id" to "",
+        )
+        val host = MobilePlayback.LEGACY_HOSTS.first()
+        val request = legacyPlaybackRequest("https://$host/reading/bookapi/video_tab/multi_video_model/v1", identity, extra, null)
+        val text = executeLegacy(request)
+        if (text.isBlank()) throw EmptyPlaybackResponseException()
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: throw IOException("播放信息格式异常")
+        val code = root.optInt("code", root.optInt("Code", -1))
+        if (code != 0) throw IOException("播放接口暂不可用（错误码 $code）")
+        val data = root.optJSONObject("data") ?: throw IOException("播放信息为空")
+        val rows = data.optJSONObject("video_model_data") ?: data
+        val raw = rows.optJSONObject(id)?.opt("video_model") ?: return null
+        return when (raw) {
+            is JSONObject -> raw
+            is String -> runCatching { JSONObject(raw) }.getOrNull()
+            else -> null
+        }
+    }
+
+    private fun executeLegacy(request: okhttp3.Request.Builder): String = RequestScope.execute(http.newCall(request.build())) { response ->
+        if (response.code == 429) throw PlaybackRateLimitedException(retryAfterMs(response))
+        if (!response.isSuccessful) throw IOException("播放接口请求失败（HTTP ${response.code}）")
+        response.body?.string().orEmpty()
+    }
+
+    /** 旧签名形态请求：注册画像 + 7.3.9.32 指纹走旧 Signer，再用 PlayerSigner 生成真四头
+     *  （占位签名头一律剔除，见上游 playbackRequest 2026-11-24 口径）。 */
+    private fun legacyPlaybackRequest(base: String, identity: PlaybackDeviceSession.Profile, extra: Map<String, String>, body: ByteArray?): okhttp3.Request.Builder {
+        val profile = identity.values + mapOf(
+            "version_code" to "73932", "manifest_version_code" to "73932",
+            "update_version_code" to "73932", "pv_player" to "73932",
+            "version_name" to "7.3.9.32",
+        )
+        val signed = signer.signPlayback(base, profile + extra, body, LEGACY_PLAYER_UA)
+        val query = signed.url.substringAfter('?', "")
+        val ticket = query.split('&').firstOrNull { it.startsWith("_rticket=") }?.substringAfter('=')?.toLongOrNull()
+        val real = if (ticket != null) PlayerSigner.headers(query, body, ts = ticket / 1000, ticket = ticket) else PlayerSigner.headers(query, body)
+        val placeholder = setOf("x-gorgon","x-helios","x-medusa","x-argus","x-ladon","x-khronos","x-ss-stub","x-ss-req-ticket","x-medias","x-tt-dt")
+        val kept = signed.headers.filterKeys { it.lowercase() !in placeholder }
+        val builder = okhttp3.Request.Builder().url(signed.url)
+            .header("User-Agent", VendorConstants.VIDEO_UA)
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+        (kept + real).forEach { (key, value) -> builder.header(key, value) }
+        if (identity.cookie.isNotBlank()) builder.header("Cookie", identity.cookie)
+        if (body != null) builder.post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        return builder
     }
     /** 新路由的播放模型在 `data.video_model`，旧路由在 `data[<vid>].video_model`；两种都可能被序列化成字符串。 */
     private fun modelOf(value: Any?): JSONObject? = when(value) {
@@ -1499,6 +1472,10 @@ open class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().con
         /** 空响应换身份的次数上限：1 次 = 最多 2 台匿名设备。
          *  2026-11-23 压缩请求时从 2 降到 1：一台设备只给一次模型，第三台的成功率远抵不上多出的 4 发请求。 */
         private const val MAX_IDENTITY_RESETS=1
+        /** 同一台设备失败后 30 秒内不再注册新身份（上游 emptyPlaybackRotated 冷却口径）。 */
+        private const val IDENTITY_ROTATE_GUARD_MS=30_000L
+        /** 旧签名形态（ARGUS）的播放器 UA，与上游 tsukiyo-zero VendorConstants.PLAYER_UA 逐字一致。 */
+        private const val LEGACY_PLAYER_UA="com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)"
         /** 非空失败时的换路径阶梯（每台身份最多各 1 发，仅在首台身份上执行）。
          *  顺序对齐上游 PhoenixReadPlaybackTransport：升 device_level → 平铺路径 → video_tab（由调用方接着打）。 */
         private val ESCALATION_ROUTES=listOf(

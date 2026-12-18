@@ -14,7 +14,10 @@ import java.io.IOException
 
 class ContentRepositoryTest {
     // 冷却状态是进程级共享的：一个用例的空响应会毒到下一个，必须逐例清空。
-    @Before fun clearPlaybackCooldown() = ContentRepository.resetPlaybackCooldown()
+    @Before fun clearPlaybackCooldown() {
+        ContentRepository.resetPlaybackCooldown()
+        PlaybackShapeMemory.resetForTest()
+    }
     /** 解出模型请求的 gzip JSON body（兼容重取请求在 biz_param 里多 `force_codec` 字段，靠它区分）。 */
     private fun gzBody(request: Request): String = runCatching {
         val buffer=okio.Buffer()
@@ -63,7 +66,7 @@ class ContentRepositoryTest {
             } else """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
         }
         val error=assertThrows(UnplayableVideoException::class.java) { repo.stream("123",1080) }
-        // 上游 0.1.44 形态矩阵：取址首选 video-model-v5（单集形态），诊断路由标记随之更新。
+        // 形态矩阵首选 video-model-v5，诊断里的路由标记随之变成形态名。
         assertTrue(error.diagnostic.startsWith("route=video-model-v5"))
         assertTrue(error.diagnostic.contains("video_list=video_1:bytevc2:1080:enc/enc;video_5:bytevc2:720:enc/empty"))
     }
@@ -73,18 +76,15 @@ class ContentRepositoryTest {
             if(request.url.host=="example.com") {
                 val rows=JSONObject().put("video_0",JSONObject().put("vheight",720).put("codec_type","bytevc2").put("main_url","qAABAAAA=="))
                 JSONObject().put("video_info",JSONObject().put("data",JSONObject().put("video_list",rows))).toString()
-            } else if(request.url.encodedPath==v5Path)
-                // v5 用「错误码」这种非空失败，才允许走 video_tab 兜底（空响应会直接触发冷却）。
+            } else if(request.url.encodedPath in listOf(currentPath,preloadPath))
+                // 现行两个 V5 形态用「错误码」这种非空失败，继续落到 GET video_tab 兜底。
                 """{"code":100103,"message":"invalid param"}"""
             else if(request.url.encodedPath==tabPath)
                 """{"code":0,"data":{"video_model_data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}}"""
-            // 平铺 /v1 也给错误码：只有「非空失败」才允许继续往 tab 兜底，空响应会直接判额度用尽。
-            else if(request.url.encodedPath==flatPath)
-                """{"code":100103,"message":"invalid param"}"""
             else ""
         }
         val error=assertThrows(UnplayableVideoException::class.java) { repo.stream("123",1080) }
-        // 模型来自 LEGACY video_tab 兜底，路由标记保留 video_tab|。
+        // video_tab 形态自带「video_tab|主机」路由标记，诊断里保留它定位命中的主机。
         assertTrue(error.diagnostic.startsWith("route=video_tab|"))
     }
 
@@ -223,7 +223,6 @@ class ContentRepositoryTest {
 
     private fun videoInfo() =
         """{"video_info":{"data":{"video_list":{"video_0":{"vheight":1080,"codec_type":"h264","main_url":"https://example.com/a.mp4"}}}}}"""
-    private val tabPath="/reading/bookapi/video_tab/multi_video_model/v1/"
     // 2026-11-25 对齐上游 0.1.40：单集 video_model/v1 是官方 7.4.5.32 现行端点（11-24 放行），首选。
     private val currentPath="/novel/player/video_model/v1/"
     // 现行批量协议（上游 0.16.14）：reading.snssdk.com + preload/v1 + F21=312，退居第二形态。
@@ -231,6 +230,10 @@ class ContentRepositoryTest {
     // 老的 7.4.3.32 形态：现行协议给了非空失败才回退到它。
     private val v5Path="/novel/player/multi_video_model/player/v1"
     private val flatPath="/novel/player/multi_video_model/v1"
+    // 对齐上游 tsukiyo-zero：GET video_tab 路径不带尾斜杠，主机走 sinfonlineb。
+    private val tabPath="/reading/bookapi/video_tab/multi_video_model/v1"
+    // 9 个形态的代际顺序（与 PlaybackShape.all 一致）：同一身份的请求路径序列。
+    private val shapePaths=listOf(currentPath,preloadPath,tabPath,currentPath,v5Path,flatPath,tabPath,flatPath,v5Path)
 
     @Test fun currentModelRouteSuppliesPlaybackModelWithASingleRequest() {
         val paths=mutableListOf<String>()
@@ -246,28 +249,26 @@ class ContentRepositoryTest {
         assertEquals(listOf(currentPath),paths)
     }
 
-    @Test fun nonEmptyFailureFallsBackToLegacyPostRoute() {
+    @Test fun nonEmptyFailureFallsBackToVideoTabRoute() {
         val paths=mutableListOf<String>()
         val repo=repository { request ->
             when {
                 request.url.host=="example.com" -> videoInfo()
-                // V5 三条形态全给错误码（非空失败）：不算额度用尽，允许回退 LEGACY 形态。
-                request.url.encodedPath in listOf(currentPath,preloadPath,v5Path) -> {
+                request.url.encodedPath in listOf(currentPath,preloadPath) -> {
                     paths += request.url.encodedPath
+                    // 现行协议非空失败（有错误码、没有模型）：继续走形态矩阵下一条。
                     """{"code":100001}"""
                 }
-                // LEGACY 单集 POST 也空：继续 video_tab 兜底。
                 request.url.encodedPath==tabPath -> {
                     paths += tabPath
-                    """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
+                    """{"code":0,"data":{"video_model_data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}}"""
                 }
-                else -> { paths += request.url.encodedPath; "" }
+                else -> ""
             }
         }
         assertEquals("1080P",repo.stream("123").quality)
-        // V5 单集错误码 → V5 preload 错误码 → V5 player 错误码 → LEGACY 单集空 → LEGACY video_tab 命中。
-        assertTrue(paths.size>=4)
-        assertTrue(paths.contains(tabPath))
+        // 单集错误码 → preload 错误码 → GET video_tab 命中。
+        assertEquals(listOf(currentPath,preloadPath,tabPath),paths)
     }
 
     @Test fun inlineVideoListArrayServesStreamWithoutFallbackRequest() {
@@ -330,55 +331,70 @@ class ContentRepositoryTest {
             paths += request.url.encodedPath
             if(request.url.host=="example.com") videoInfo() else ""
         }
-        // 形态矩阵（上游 0.1.44）：空响应不再误报限流，全矩阵打完后换身份，
-        // 仍全空 + 身份用尽 → 报 IOException「取址未命中（非限流）」，不触发冷却。
-        // 首台身份 5 发（V5 单集/preload/player + LEGACY 单集[内接 tab]），第二台 2 发，共 7 发。
-        val first=assertThrows(java.io.IOException::class.java) { repo.stream("123") }
-        assertTrue(first.message.orEmpty().contains("取址未命中") || first.message.orEmpty().contains("限流"))
-        // 7 发后身份用尽，报非限流错误。
-        assertEquals(7,paths.size)
-        // 空响应不再触发冷却：立刻重试仍会发请求（矩阵重新打一轮）。
-        val before=paths.size
-        assertThrows(Exception::class.java) { repo.stream("456") }
-        assertTrue(paths.size>before)
+        val first=assertThrows(PlaybackThrottledException::class.java) { repo.stream("123") }
+        assertTrue(first.remainingMs>0)
+        // 形态矩阵 9 条 × 2 台身份 = 18 发后进入冷却（全部空响应才会触发「限流」）。
+        val expected=shapePaths+shapePaths
+        assertEquals(expected,paths)
+        // 冷却期内换一集：一个请求都不发，立刻失败。
+        assertThrows(PlaybackThrottledException::class.java) { repo.stream("456") }
+        assertEquals(expected,paths)
     }
 
-    @Test fun nonEmptyFailureIsCappedAtTenRequests() {
-        // 形态矩阵（上游 0.1.44）：首台身份 5 发（V5 单集/preload/player + LEGACY 单集[内接 tab]），
-        // 第二台身份 2 发（V5 单集/preload，LEGACY 不再扫），合计 7 发（旧链路是 12 发）。
-        // 非空失败不再误报限流——矩阵全空且身份用尽时报「取址失败」而非「限流」。
+    @Test fun nonEmptyFailureIsNotReportedAsRateLimited() {
+        // 全部形态都回错误码（非空失败）不属于「空响应额度用尽」：换一台身份重试一轮后
+        // 抛接口错误本身，不再误报「官方接口限流中」。
         val paths=mutableListOf<String>()
         val repo=repository { request ->
             paths += request.url.encodedPath
             if(request.url.host=="example.com") videoInfo() else """{"code":100103,"message":"invalid param"}"""
         }
-        assertThrows(Exception::class.java) { repo.stream("123") }
-        assertEquals(7,paths.size)
+        val error=assertThrows(IOException::class.java) { repo.stream("123") }
+        assertTrue(error.message.orEmpty().contains("100103"))
+        assertEquals(shapePaths+shapePaths,paths)
+    }
+
+    @Test fun argusFallbackSuppliesModelWhenV5ShapesFail() {
+        // V5 三条形态全空时，第 4 条形态（video_model/v1 + 旧签名真四头）应接管并命中。
+        val requests=mutableListOf<Request>()
+        val repo=repository { request ->
+            requests += request
+            when {
+                request.url.host=="example.com" -> videoInfo()
+                request.url.encodedPath==currentPath && request.header("x-argus")!=null ->
+                    """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
+                else -> ""
+            }
+        }
+        assertEquals("1080P",repo.stream("123").quality)
+        assertEquals(listOf(currentPath,preloadPath,tabPath,currentPath),requests.map{it.url.encodedPath}.take(4))
+        val argus=requests[3]
+        assertNotNull(argus.header("x-argus"))
+        assertNotNull(argus.header("x-gorgon"))
+        assertNull(argus.header("x-medusa"))
     }
 
     @Test fun blankResponseSucceedsOnVideoTabWithoutRotatingIdentity() {
-        // 形态矩阵（上游 0.1.44）：V5 单集/preload/player 全空 → LEGACY video_tab 兜底命中。
+        // 现行协议空响应时，同一身份的 video_tab（v5 签名）能直接拿到模型。
         // 命中后不再换设备——这是「少发请求」与「能播」同时成立的唯一组合。
         val requests=mutableListOf<Request>()
         val repo=repository { request ->
             requests += request
             when {
                 request.url.host=="example.com" -> videoInfo()
-                // V5 三条形态全空
-                request.url.encodedPath in listOf(currentPath,preloadPath,v5Path) -> ""
-                // LEGACY 单集 POST 也空
-                request.url.encodedPath==currentPath && request.method=="POST" && requests.size>3 -> ""
+                request.url.encodedPath in listOf(currentPath,preloadPath) -> ""
                 else -> """{"code":0,"data":{"video_model_data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}}"""
             }
         }
         val stream=repo.stream("123")
         assertTrue(stream.url.isNotBlank())
-        // V5 三条 + LEGACY 单集 + LEGACY tab：前 4 个请求全空，第 5 个（tab）命中。
-        val tabPaths=requests.map{it.url.encodedPath}
-        assertTrue(tabPaths.contains(tabPath))
-        val tab=requests.last { it.url.encodedPath==tabPath }
-        // GET + 旧 Argus 签名头；空字节只是签名输入，不该出现 POST 专用的 stub / Content-Encoding。
+        assertEquals(listOf(currentPath,preloadPath,tabPath),requests.map{it.url.encodedPath}.take(3))
+        val tab=requests[2]
+        // GET + v5 三头；空字节只是签名输入，不该出现 POST 专用的 stub / Content-Encoding。
         assertEquals("GET",tab.method)
+        assertTrue(tab.header("x-khronos").orEmpty().isNotBlank())
+        assertTrue(tab.header("x-helios").orEmpty().isNotBlank())
+        assertTrue(tab.header("x-medusa").orEmpty().isNotBlank())
         assertNull(tab.header("x-ss-stub"))
         assertNull(tab.header("Content-Encoding"))
         assertNull(tab.header("Content-Type"))
@@ -394,19 +410,15 @@ class ContentRepositoryTest {
             calls++
             paths += request.url.encodedPath
             when {
-                // 首台设备：形态矩阵 5 发全空（V5 3 发 + LEGACY 单集[内接 tab]）= 额度用尽；
-                // 第二台身份从第 6 发起，首选 V5_SINGLE（calls=6 > 5）命中。
-                calls<=5 -> ""
+                calls<=shapePaths.size -> ""            // 首台设备：9 条形态全空 = 额度用尽
                 request.url.host=="example.com" -> videoInfo()
                 else -> """{"code":0,"data":{"123":{"video_model":{"fallback_api":"https://example.com/stream"}}}}"""
             }
         }
         val stream=repo.stream("123")
         assertTrue(stream.url.isNotBlank())
-        // 换身份后仍在同一条首选路由（单集 video_model/v1）上重试，命中（第 6 发）。
-        // 前 5 发全空，第 6 发命中；末尾 /stream 是命中后 fallback_api 的取流请求。
-        assertEquals(6,paths.count { it!="/stream" })
-        assertEquals(currentPath,paths[5])
+        // 换身份后仍在同一条首选路由（单集 video_model/v1）上重试，不是改打别的路由。
+        assertEquals(shapePaths+currentPath,paths.take(shapePaths.size+1))
     }
 
     private fun repository(clock: () -> Long = System::currentTimeMillis, respond: (Request) -> String) = ContentRepository(
@@ -734,67 +746,23 @@ class ContentRepositoryTest {
         assertEquals(ids,repo.detail("123").episodes)
     }
 
-    @Test fun detailLitePrefersOfficialDetailAndFallsBackToSiteHtml() {
-        // 2026-12-16 起官网详情页被 acrawler 反爬挑战拦截（没有 _ROUTER_DATA）：详情优先走官方
-        // video_detail/v1，官方接口失败才回落官网 HTML（保留官网下发的分集）。
-        val ids=(1..5).map { "900$it" }
-        val repo=repository { request ->
-            if(request.url.encodedPath=="/novel/player/video_detail/v1/") {
-                val rows=JSONArray(); ids.forEach { rows.put(JSONObject().put("vid",it)) }
-                JSONObject().put("code",0).put("data",JSONObject().put("video_data",JSONObject()
-                    .put("series_title","测试剧").put("series_intro","简介").put("series_cover","https://example.com/c.jpg")
-                    .put("episode_cnt",5).put("episode_right_text","全5集").put("video_list",rows))).toString()
-            } else throw AssertionError("官方详情成功后不该再请求官网详情页")
-        }
-        val d=repo.detailLite("123")
-        assertEquals(ids,d.episodes)
-        assertEquals("测试剧",d.series.title)
-        assertEquals("简介",d.series.description)
-        assertEquals("全5集",d.series.badge)
-
+    @Test fun feedDetailLiteKeepsSiteEpisodesAndSkipsOfficialDetailApi() {
+        // detailLite 是纯轻量详情：只要起播第一集，不打官方详情接口。
         val series=JSONObject().put("series_id","123").put("series_name","测试剧").put("episode_cnt",60)
             .put("vid_list",JSONArray().put("v1_a").put("v1_b").put("v1_c"))
         val html="""<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":$series}}};</script>"""
         var calls=0
-        val fallback=repository { calls++; html }
-        assertEquals(listOf("v1_a","v1_b","v1_c"),fallback.detailLite("123").episodes)
-        assertEquals(2,calls)
-    }
-
-    @Test fun officialDetailBuildsSeriesEpisodesAndSocialFromVideoDetail() {
-        val rows=JSONArray().put(JSONObject().put("vid","900")).put(JSONObject().put("vid","901"))
-        val videoData=JSONObject()
-            .put("series_title","官方剧名").put("series_intro","官方简介")
-            .put("series_cover","https://example.com/cover.jpg").put("episode_cnt",2)
-            .put("episode_right_text","全2集")
-            .put("category_schema",JSONArray().put(JSONObject().put("name","爱情")).put(JSONObject().put("name","古风")).toString())
-            .put("secondary_infos",JSONArray().put(JSONObject().put("data_type",4).put("content","9.4分")))
-            .put("followed_cnt",1453172).put("hot_score",66675804)
-            .put("series_sub_title_list",JSONArray().put("全2集").put("红果热度值6667万"))
-            .put("video_list",rows)
-        val paths=mutableListOf<String>()
-        val repo=repository { request ->
-            paths+=request.url.encodedPath
-            if(request.url.encodedPath=="/novel/player/video_detail/v1/")
-                JSONObject().put("code",0).put("data",JSONObject().put("video_data",videoData)).toString()
-            else throw AssertionError("官方详情成功后不该再请求官网详情页")
-        }
-        val d=repo.detailLite("123")
-        assertEquals(listOf("900","901"),d.episodes)
-        assertEquals("官方剧名",d.series.title)
-        assertEquals("https://example.com/cover.jpg",d.series.cover)
-        assertEquals("官方简介",d.series.description)
-        assertEquals("爱情 · 古风",d.series.tags)
-        assertEquals(9.4,d.social.rating,0.001)
-        assertEquals("145.3万收藏",d.social.favoriteText)
-        assertEquals("6667万热度",d.social.heatText)
-        assertEquals(listOf("/novel/player/video_detail/v1/"),paths)
+        val repo=repository { calls++; html }
+        assertEquals(listOf("v1_a","v1_b","v1_c"),repo.detailLite("123").episodes)
+        assertEquals(1,calls)
     }
 
     @Test fun feedDetailFillsFullEpisodesForBinge() {
         // 自由刷剧按 ←/→ 转本剧连播：官网匿名页只给 3 集，必须补齐全量才够得到后面的集数。
-        // 2026-12-16 起官网详情页被 acrawler 拦截，官方详情接口直接带回全量分集（一次请求，不再回落官网）。
         val ids=(1..60).map { "900$it" }
+        val series=JSONObject().put("series_id","123").put("series_name","测试剧").put("episode_cnt",60)
+            .put("vid_list",JSONArray().put("v1_a").put("v1_b").put("v1_c"))
+        val html="""<script>_ROUTER_DATA={"loaderData":{"detail_page":{"seriesDetail":$series}}};</script>"""
         var detailApiCalls=0
         val repo=repository { request ->
             if(request.url.encodedPath=="/novel/player/video_detail/v1/") {
@@ -802,9 +770,8 @@ class ContentRepositoryTest {
                 val rows=JSONArray()
                 ids.forEach { rows.put(JSONObject().put("vid",it)) }
                 JSONObject().put("code",0)
-                    .put("data",JSONObject().put("video_data",JSONObject()
-                        .put("series_title","测试剧").put("episode_cnt",60).put("video_list",rows))).toString()
-            } else throw AssertionError("官方详情成功后不该再请求官网详情页")
+                    .put("data",JSONObject().put("video_data",JSONObject().put("video_list",rows))).toString()
+            } else html
         }
         assertEquals(ids,repo.detailFeed("123").episodes)
         assertEquals(1,detailApiCalls)

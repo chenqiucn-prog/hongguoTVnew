@@ -1,93 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.core
 
 /**
- * 取址「形态」矩阵（对齐上游 jycao2 0.1.44 修复）。
+ * 播放取址的「形态」= 路径 × 签名规范，移植自上游 tsukiyo-zero/hongguoTV（0.1.44）。
  *
- * 官方 /novel/player/ 取址接口族长期对空体/拒绝形态敏感：同一台机器换一条
- * 接口路径、或换一个签名器，结果可能完全不同。历史上 9.7MB 的「限流」误报
- * 根因正是：本地一直用「单集形态」去请求，命中官方拒绝/空体路径。0.1.44
- * 起把「路径 × 签名器」拆成可记忆、可轮转的矩阵，避免把单点失败误报成限流，
- * 并把官方真实使用的旧签名形态（argus 真四头）一并保留为兜底。
- *
- * 设计约束：
- * - 仅描述「路径 + 签名器」，不含具体参数——具体参数由 ContentRepository 组装；
- * - 形态记忆只记录「最近一次成功」的 shapeKey，不持久化任何敏感数据；
- * - 矩阵顺序即重试顺序：V5 系优先（与上游新指纹一致），ARGUS 旧形态兜底。
+ * 平台在 2026-11 起反复切换放行组合（同一路径换签名、同一签名换路径都会整批 200+0），
+ * 固定一条顺序会跟着站方改动静默失效；这里保留完整候选矩阵并记住最近一次成功的形态，
+ * 站方再切换时无需发版即可自动走到可用组合。
  */
-
-/** 单条取址路径（不含签名器）。 */
-enum class PlaybackPath(val label: String) {
-    V5_SINGLE("video-model-v5"),
-    V5_PRELOAD("video-model-preload-v5"),
-    V5_PLAYER("video-model-player-v5"),
-    LEGACY_SINGLE("video-model-legacy"),
-    LEGACY_TAB("video-tab-legacy"),
+enum class PlaybackPath(val label: String, val segment: String) {
+    /** 官方 7.4.5.32 单集取址：`reading.snssdk.com/novel/player/video_model/v1/`。 */
+    POST_VIDEO_MODEL("video-model", "novel/player/video_model/v1/"),
+    /** 官方 7.4.5.32 预加载形态：`reading.snssdk.com/novel/player/multi_video_model/preload/v1`。 */
+    POST_PRELOAD("preload", "novel/player/multi_video_model/preload/v1"),
+    /** GET video_tab：`api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1`。 */
+    GET_VIDEO_TAB("get", "reading/bookapi/video_tab/multi_video_model/v1"),
+    /** 旧多集端点：`api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1`。 */
+    POST_PLAYER("player", "novel/player/multi_video_model/player/v1"),
+    /** 旧多集端点：`.../novel/player/multi_video_model/v1`。 */
+    POST_V1("v1", "novel/player/multi_video_model/v1"),
 }
 
-/** 签名器类型：V5 走 [ContentRepository.argusSigner] 的 V5 分支；ARGUS 走旧四头。 */
-enum class PlaybackSignerKind { V5, ARGUS }
+enum class PlaybackSignerKind(val label: String) { V5("v5"), ARGUS("argus") }
 
-/** 一条可记忆、可轮转的取址形态（路径 × 签名器）。 */
 data class PlaybackShape(val path: PlaybackPath, val signer: PlaybackSignerKind) {
-    val shapeKey: String = path.label + ":" + signer.name
+    val label: String = "${path.label}-${signer.label}"
+
+    companion object {
+        /** 默认顺序与上游一致：近期验证过的组合优先，其余作为兜底矩阵。 */
+        val all: List<PlaybackShape> = listOf(
+            PlaybackShape(PlaybackPath.POST_VIDEO_MODEL, PlaybackSignerKind.V5),
+            PlaybackShape(PlaybackPath.POST_PRELOAD, PlaybackSignerKind.V5),
+            PlaybackShape(PlaybackPath.GET_VIDEO_TAB, PlaybackSignerKind.V5),
+            PlaybackShape(PlaybackPath.POST_VIDEO_MODEL, PlaybackSignerKind.ARGUS),
+            PlaybackShape(PlaybackPath.POST_PLAYER, PlaybackSignerKind.V5),
+            PlaybackShape(PlaybackPath.POST_V1, PlaybackSignerKind.ARGUS),
+            PlaybackShape(PlaybackPath.GET_VIDEO_TAB, PlaybackSignerKind.ARGUS),
+            PlaybackShape(PlaybackPath.POST_V1, PlaybackSignerKind.V5),
+            PlaybackShape(PlaybackPath.POST_PLAYER, PlaybackSignerKind.ARGUS),
+        )
+
+        fun parse(value: String?): PlaybackShape? = all.firstOrNull { it.label == value }
+    }
 }
 
 /**
- * 形态矩阵：按「优先命中、旧形态兜底」排序。
- *
- * V5_SINGLE 为官方 0.1.44 起的主形态；ARGUS 两条为旧官方真实使用路径，
- * 在 V5 全空时兜底。矩阵顺序由 [PlaybackShapeMemory] 与重试循环共同遵循。
+ * 记住最近一次成功的形态：进程内生效，[onChange] 由 app 层接到偏好存储上。
+ * 首选形态连续失败两次即清空，避免平台长期关掉某条组合时每次都白试。
  */
-object PlaybackShapes {
-    val ALL: List<PlaybackShape> = listOf(
-        PlaybackShape(PlaybackPath.V5_SINGLE, PlaybackSignerKind.V5),
-        PlaybackShape(PlaybackPath.V5_PRELOAD, PlaybackSignerKind.V5),
-        PlaybackShape(PlaybackPath.V5_PLAYER, PlaybackSignerKind.V5),
-        // 旧签名兜底：官方旧版本真实路径（argus 真四头）。
-        PlaybackShape(PlaybackPath.LEGACY_SINGLE, PlaybackSignerKind.ARGUS),
-        PlaybackShape(PlaybackPath.LEGACY_TAB, PlaybackSignerKind.ARGUS),
-    )
+object PlaybackShapeMemory {
+    @Volatile private var preferred: PlaybackShape? = null
+    private val failures = mutableMapOf<PlaybackShape, Int>()
 
-    /** 仅 V5 形态（首选，命中率高时直接走前 3 条）。 */
-    val V5_ONLY: List<PlaybackShape> = ALL.filter { it.signer == PlaybackSignerKind.V5 }
+    @Volatile var onChange: ((PlaybackShape?) -> Unit)? = null
 
-    /** 仅 ARGUS 旧形态（V5 全空时兜底）。 */
-    val LEGACY_ONLY: List<PlaybackShape> = ALL.filter { it.signer == PlaybackSignerKind.ARGUS }
+    fun current(): PlaybackShape? = preferred
 
-    fun byKey(key: String): PlaybackShape? = ALL.firstOrNull { it.shapeKey == key }
-}
+    @Synchronized
+    fun restore(shape: PlaybackShape?) {
+        preferred = shape
+        failures.clear()
+    }
 
-/**
- * 形态记忆：记录最近一次「成功取到模型」的形态，供下次优先尝试。
- *
- * 约束：只存 shapeKey（无敏感数据）；可被 [ContentRepository] 持久化到
- * prefs（key=playback-shape-v1），重启后恢复。测试用 [resetForTest] 清内存态。
- */
-final class PlaybackShapeMemory {
-    @Volatile private var lastShape: String = PlaybackShapes.ALL.first().shapeKey
+    @Synchronized
+    fun order(): List<PlaybackShape> = buildList {
+        preferred?.let { add(it) }
+        PlaybackShape.all.filterTo(this) { it != preferred }
+    }
 
-    fun current(): String = lastShape
+    @Synchronized
+    fun success(shape: PlaybackShape) {
+        failures.clear()
+        if (preferred == shape) return
+        preferred = shape
+        onChange?.invoke(shape)
+    }
 
-    fun markSuccess(shape: PlaybackShape) { lastShape = shape.shapeKey }
-
-    fun ordered(): List<PlaybackShape> {
-        val list = PlaybackShapes.ALL.toMutableList()
-        val preferred = list.indexOfFirst { it.shapeKey == lastShape }
-        if (preferred > 0) {
-            val p = list[preferred]
-            list.removeAt(preferred)
-            list.add(0, p)
+    @Synchronized
+    fun failure(shape: PlaybackShape) {
+        val count = (failures[shape] ?: 0) + 1
+        failures[shape] = count
+        if (count >= 2 && preferred == shape) {
+            preferred = null
+            failures.clear()
+            onChange?.invoke(null)
         }
-        return list
     }
 
-    fun restore(shapeKey: String?) {
-        if (shapeKey != null && PlaybackShapes.byKey(shapeKey) != null) lastShape = shapeKey
+    /** 单测用：恢复初始状态并断开持久化回调。 */
+    @Synchronized
+    internal fun resetForTest() {
+        preferred = null
+        failures.clear()
+        onChange = null
     }
-
-    fun onChange(sink: (String) -> Unit) {
-        lastShape.let { sink(it) }
-    }
-
-    fun resetForTest() { lastShape = PlaybackShapes.ALL.first().shapeKey }
 }
